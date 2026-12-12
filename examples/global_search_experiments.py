@@ -172,6 +172,15 @@ def _result_record(
         "state_synthesis_applied": result.state_synthesis_applied,
         "state_synthesis_move": result.state_synthesis_move,
         "state_synthesis_states_added": result.state_synthesis_states_added,
+        "state_specialization_proposals": result.state_specialization_proposals,
+        "state_specialization_verification_attempts": (
+            result.state_specialization_verification_attempts
+        ),
+        "state_specialization_verified_candidates": result.state_specialization_verified_candidates,
+        "state_specialization_improvements": result.state_specialization_improvements,
+        "state_specialization_applied": result.state_specialization_applied,
+        "state_specialization_move": result.state_specialization_move,
+        "state_specialization_states_added": result.state_specialization_states_added,
         "verification_step_cache_enabled": result.verification_step_cache_enabled,
         "verification_step_cache_hits": result.verification_step_cache_hits,
         "verification_step_cache_misses": result.verification_step_cache_misses,

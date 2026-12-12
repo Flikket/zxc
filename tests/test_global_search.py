@@ -195,6 +195,48 @@ def _conditional_constant_return_ir(width: int = 2, num_outputs: int = 1) -> Aut
     )
 
 
+def _constant_argument_shared_state_ir(width: int = 2) -> AutomatonIR:
+    return AutomatonIR(
+        width=width,
+        num_inputs=1,
+        num_outputs=1,
+        states=(
+            AutomatonState(
+                "entry",
+                1,
+                1,
+                (),
+                (
+                    Transition(
+                        "worker",
+                        Condition("EQ", Register(0), Immediate(0)),
+                        (Immediate(1), Immediate(2)),
+                    ),
+                    Transition(
+                        "worker",
+                        arguments=(Register(0), Immediate(0)),
+                    ),
+                ),
+            ),
+            AutomatonState(
+                "worker",
+                2,
+                3,
+                (IRInstruction("ADD", 2, (Register(0), Register(1))),),
+                (
+                    Transition(
+                        None,
+                        Condition("EQ", Register(0), Immediate(0)),
+                        (Register(2),),
+                    ),
+                    Transition(None, arguments=(Register(2),)),
+                ),
+            ),
+        ),
+        initial_state="entry",
+    )
+
+
 def _inter_block_sum_ir() -> AutomatonIR:
     return AutomatonIR(
         width=4,
@@ -1803,6 +1845,200 @@ class GlobalMachineSearchTests(unittest.TestCase):
         self.assertFalse(result.state_synthesis_applied)
         self.assertEqual(len(result.best_machine.states), 1)
         self.assertIs(result.best_verification.status, VerificationStatus.UNKNOWN)
+
+    def test_state_specialization_synthesizes_proof_gated_parameterless_clone(self):
+        ir = _constant_argument_shared_state_ir()
+        events: list[GlobalSearchStep] = []
+
+        result = optimize_automaton_global(
+            ir,
+            mini_bitvector_isa(ir.width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            simplify_cfg=False,
+            state_transform_proposal_budget=4,
+            state_specialization_proposal_budget=1,
+            max_candidate_states=3,
+            max_synthesized_state_instructions=3,
+            max_synthesized_state_output_slots=3,
+            max_synthesized_state_transition_rows=2,
+            max_exhaustive_bits=2,
+            max_cost_exhaustive_bits=2,
+            cost_model=GlobalCostModel(edge_argument_latency=1.0),
+            on_step=events.append,
+        )
+
+        # Existing split transforms can clone the shared state's interface, but
+        # cannot remove its now-constant parameter. They remain equal-cost and
+        # are rejected; the independently budgeted synthesis move improves the
+        # configured edge-transfer model instead.
+        self.assertEqual(result.state_transform_proposals, 2)
+        self.assertEqual(result.state_transform_verification_attempts, 2)
+        self.assertEqual(result.state_transform_verified_candidates, 2)
+        self.assertEqual(result.state_transform_improvements, 0)
+        self.assertFalse(result.state_transform_applied)
+        self.assertEqual(result.state_specialization_proposals, 1)
+        self.assertEqual(result.state_specialization_verification_attempts, 1)
+        self.assertEqual(result.state_specialization_verified_candidates, 1)
+        self.assertEqual(result.state_specialization_improvements, 1)
+        self.assertTrue(result.state_specialization_applied)
+        self.assertEqual(
+            result.state_specialization_move,
+            "synthesize-constant-parameter-clone",
+        )
+        self.assertEqual(result.state_specialization_states_added, 1)
+        self.assertEqual(len(events), 3)
+        self.assertEqual(
+            [event.proposal_kind for event in events[:2]],
+            ["state-split", "state-split"],
+        )
+        self.assertTrue(all(event.outcome == "rejected" for event in events[:2]))
+        self.assertTrue(
+            all(event.verification.status is VerificationStatus.VERIFIED for event in events[:2])
+        )
+        self.assertEqual(
+            events[-1].proposal_kind,
+            "synthesize-constant-parameter-clone",
+        )
+        self.assertEqual(events[-1].outcome, "accepted")
+        self.assertIs(events[-1].verification.status, VerificationStatus.VERIFIED)
+
+        self.assertEqual(len(result.best_machine.states), 3)
+        original = next(state for state in result.best_machine.states if state.name == "worker")
+        specialized = result.best_machine.states[-1]
+        self.assertTrue(specialized.name.startswith("worker__specialized_"))
+        self.assertEqual(original.num_params, 2)
+        self.assertEqual(specialized.num_params, 0)
+        self.assertEqual(len(specialized.program.instructions), 3)
+        self.assertEqual(len(specialized.program.outputs), 3)
+        self.assertEqual(specialized.transitions, original.transitions)
+        self.assertEqual(
+            result.best_machine.states[0].transitions[0].target,
+            specialized.name,
+        )
+        self.assertEqual(result.best_machine.states[0].transitions[0].arguments, ())
+        self.assertEqual(result.best_machine.num_inputs, ir.num_inputs)
+        self.assertEqual(result.best_machine.num_outputs, ir.num_outputs)
+        self.assertIs(result.best_verification.status, VerificationStatus.VERIFIED)
+        self.assertEqual(result.best_verification.checked_inputs, 1 << ir.width)
+        self.assertLess(result.best_cost, result.initial_cost)
+
+        lowered = result.to_automaton_ir()
+        for value in range(1 << ir.width):
+            expected = ir.execute((value,))
+            self.assertEqual(result.best_machine.execute(result.isa, (value,)), expected)
+            self.assertEqual(lowered.execute((value,)), expected)
+
+    def test_state_specialization_respects_caps_and_rejects_unknown(self):
+        ir = _constant_argument_shared_state_ir()
+        cap_cases = (
+            {"max_candidate_states": 2},
+            {"max_synthesized_state_instructions": 2},
+            {"max_synthesized_state_output_slots": 2},
+            {"max_synthesized_state_transition_rows": 1},
+        )
+        for cap_overrides in cap_cases:
+            with self.subTest(caps=cap_overrides):
+                caps = {
+                    "max_candidate_states": 3,
+                    "max_synthesized_state_instructions": 3,
+                    "max_synthesized_state_output_slots": 3,
+                    "max_synthesized_state_transition_rows": 2,
+                    **cap_overrides,
+                }
+                result = optimize_automaton_global(
+                    ir,
+                    mini_bitvector_isa(ir.width),
+                    extra_params=0,
+                    extra_instruction_slots=0,
+                    iterations=0,
+                    gradient_steps=0,
+                    simplify_cfg=False,
+                    state_specialization_proposal_budget=2,
+                    max_exhaustive_bits=2,
+                    **caps,
+                )
+                self.assertEqual(result.state_specialization_proposals, 0)
+                self.assertEqual(result.state_specialization_verification_attempts, 0)
+                self.assertFalse(result.state_specialization_applied)
+                self.assertEqual(len(result.best_machine.states), 2)
+
+        bounded_transform_events: list[GlobalSearchStep] = []
+        bounded_transform = optimize_automaton_global(
+            ir,
+            mini_bitvector_isa(ir.width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            simplify_cfg=False,
+            state_transform_proposal_budget=4,
+            state_specialization_proposal_budget=1,
+            max_candidate_states=2,
+            max_exhaustive_bits=2,
+            on_step=bounded_transform_events.append,
+        )
+        self.assertEqual(bounded_transform.state_transform_proposals, 2)
+        self.assertEqual(bounded_transform.state_transform_verification_attempts, 0)
+        self.assertEqual(bounded_transform.state_specialization_proposals, 0)
+        self.assertTrue(
+            all(event.outcome == "over-budget" for event in bounded_transform_events)
+        )
+
+        with self.assertRaisesRegex(ValueError, "initial automaton exceeds"):
+            optimize_automaton_global(
+                ir,
+                mini_bitvector_isa(ir.width),
+                state_specialization_proposal_budget=1,
+                max_candidate_states=1,
+            )
+        with self.assertRaisesRegex(ValueError, "max_synthesized_state_transition_rows"):
+            optimize_automaton_global(
+                ir,
+                mini_bitvector_isa(ir.width),
+                state_specialization_proposal_budget=1,
+                max_synthesized_state_transition_rows=0,
+            )
+
+        wide_ir = _constant_argument_shared_state_ir(width=64)
+
+        def prefer_specialized(machine, _isa, _inputs):
+            return (
+                0.0
+                if any(
+                    state.num_params == 0 and "__specialized_" in state.name
+                    for state in machine.states
+                )
+                else 1.0
+            )
+
+        unknown = optimize_automaton_global(
+            wide_ir,
+            mini_bitvector_isa(wide_ir.width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            simplify_cfg=False,
+            state_specialization_proposal_budget=1,
+            max_candidate_states=3,
+            max_synthesized_state_instructions=3,
+            max_synthesized_state_output_slots=3,
+            max_synthesized_state_transition_rows=2,
+            max_exhaustive_bits=0,
+            max_cost_exhaustive_bits=0,
+            random_trials=0,
+            cost_model=prefer_specialized,
+        )
+        self.assertEqual(unknown.state_specialization_proposals, 1)
+        self.assertEqual(unknown.state_specialization_verification_attempts, 1)
+        self.assertEqual(unknown.state_specialization_verified_candidates, 0)
+        self.assertEqual(unknown.state_specialization_improvements, 0)
+        self.assertFalse(unknown.state_specialization_applied)
+        self.assertEqual(len(unknown.best_machine.states), 2)
+        self.assertIs(unknown.best_verification.status, VerificationStatus.UNKNOWN)
 
     def test_large_domain_remains_unknown_without_a_formal_proof(self):
         ir = AutomatonIR(
