@@ -73,6 +73,19 @@ need a strict cost improvement to be applied, and the clone/split experiment
 needs an explicit cost model that rewards its specialization. These are
 conservative experiments, not arbitrary state synthesis.
 
+The first separate bounded-synthesis family is enabled with
+`state_synthesis_proposal_budget=N`. It factors an existing terminal row with
+an all-immediate return payload into one newly synthesized state with zero
+parameters, one unconditional return row, and one constant instruction/output
+slot per unique returned value. Hard caps apply through `max_candidate_states`
+(default 64), `max_synthesized_state_instructions` (default 8), and
+`max_synthesized_state_output_slots` (default 8). The state is generated from
+the constant values and is not a clone. Every proposal still goes through the
+original whole-FSM verifier and is adopted only after `VERIFIED` plus a strict
+cost improvement; `UNKNOWN` is rejected. This is an intentionally narrow first
+slice of stage 8; program growth, new guards/payloads, and synthesized clone
+interfaces remain future work.
+
 Incremental whole-FSM verification is opt-in through
 `cache_finite_verification_steps=True` and/or
 `cache_finite_verification_traces=True`. The bounded run-local step cache

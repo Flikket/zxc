@@ -273,9 +273,20 @@ proof-gated; only `VERIFIED` candidates with a strict cost improvement are
 adopted. Equal-cost merges/inlines are rejected even when they reduce machine
 shape; a split likewise needs a cost model that rewards its specialization.
 These are bounded experimental neighborhoods, not unrestricted graph
-synthesis. Cyclic CFGs with a reachable one-sided return remain `UNKNOWN`
-unless finite-input checking finds a counterexample; acyclic CFGs can prove
-equivalent returns reached after different numbers of internal blocks.
+synthesis. The first separate synthesis family is opt-in through
+`state_synthesis_proposal_budget=N`: it factors a terminal row whose payload is
+all immediates into a newly built zero-parameter constant-return state. Each
+proposal adds at most one state, with `max_candidate_states` (default 64),
+`max_synthesized_state_instructions` (default 8), and
+`max_synthesized_state_output_slots` (default 8) as hard caps. Its return tuple
+is synthesized from the row's unique constants; this is not a copied state. A
+candidate is adopted only after the full whole-FSM verifier returns `VERIFIED`
+and the cost strictly improves. Results expose synthesis proposals, proof
+attempts, verified candidates, improvements, and the applied move. This is the
+first bounded synthesis slice, not arbitrary CFG synthesis. Cyclic CFGs with a
+reachable one-sided return remain `UNKNOWN` unless finite-input checking finds
+a counterexample; acyclic CFGs can prove equivalent returns reached after
+different numbers of internal blocks.
 `to_automaton_ir()` lowers the built-in mini-ISA operations and boolean gates;
 other ISA plugins can execute/search `MachineAutomaton` directly and need a
 backend-specific lowering for their opcodes.
@@ -304,10 +315,11 @@ field diffs—use `--trace` instead. The Python API preserves this stream throug
 `optimize_automaton_global(..., on_step=callback)`; the compact API is
 `on_best=callback`. Both receive a `GlobalSearchStep`, and both streams can be
 requested together. With a nonzero Python API
-`transition_table_proposal_budget`, `on_step` also appends the post-search
-row-edit proposals; those events have no temperature and are counted separately
-from MCMC proposals in the result. Search results also report proposal counts
-and separate search/proof wall times.
+`transition_table_proposal_budget`, `state_transform_proposal_budget`, or
+`state_synthesis_proposal_budget`, `on_step` also appends the corresponding
+post-search proposals; those events have no temperature and are counted
+separately from MCMC proposals in the result. Search results also report
+proposal counts and separate search/proof wall times.
 
 A reproducible comparison runner tests local-only, guide-only, mixed, linear
 and geometric temperature schedules, multi-start at the same total proposal

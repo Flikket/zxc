@@ -1222,6 +1222,90 @@ def _state_transform_candidates(
             return
 
 
+def _synthesize_constant_return_candidates(
+    machine: MachineAutomaton,
+    isa: InstructionSet,
+    constants_by_value: dict[int, str],
+    *,
+    proposal_budget: int,
+    max_candidate_states: int,
+    max_state_instructions: int,
+    max_state_output_slots: int,
+) -> Iterator[tuple[str, MachineAutomaton]]:
+    """Synthesize one zero-parameter constant-return state for a terminal row.
+
+    This first shape-changing grammar rule factors a terminal row whose entire
+    return tuple is immediate into a newly synthesized state. It adds exactly
+    one state, gives it zero parameters and one unconditional row, and creates
+    at most one zero-arity ISA instruction per distinct returned constant.
+    """
+    if proposal_budget <= 0 or len(machine.states) + 1 > max_candidate_states:
+        return
+
+    occupied_names = {state.name for state in machine.states}
+    base_name = "__zxc_synth_return"
+    name_suffix = 0
+    while f"{base_name}_{name_suffix}" in occupied_names:
+        name_suffix += 1
+    synth_name = f"{base_name}_{name_suffix}"
+
+    seen: set[MachineAutomaton] = {machine}
+    yielded = 0
+    mask = (1 << machine.width) - 1
+    for source_index, source in enumerate(machine.states):
+        for edge_index, edge in enumerate(source.transitions):
+            if edge.target is not None or not edge.arguments:
+                continue
+            if not all(isinstance(value, Immediate) for value in edge.arguments):
+                continue
+
+            values = tuple(value.value & mask for value in edge.arguments)
+            unique_values = tuple(dict.fromkeys(values))
+            if (
+                len(unique_values) > max_state_instructions
+                or len(unique_values) > max_state_output_slots
+            ):
+                continue
+            constant_opcodes = tuple(
+                constants_by_value.get(value) for value in unique_values
+            )
+            if any(opcode is None for opcode in constant_opcodes):
+                continue
+
+            value_slots = {
+                value: index for index, value in enumerate(unique_values)
+            }
+            program = Program(
+                tuple(isa.make_instruction(opcode) for opcode in constant_opcodes),
+                tuple(range(len(unique_values))),
+            )
+            synthesized_return = Transition(
+                None,
+                arguments=tuple(Register(value_slots[value]) for value in values),
+            )
+            synthesized_state = MachineState(
+                synth_name,
+                base_num_params=0,
+                num_params=0,
+                program=program,
+                transitions=(synthesized_return,),
+            )
+
+            transitions = list(source.transitions)
+            transitions[edge_index] = Transition(synth_name, edge.condition, ())
+            states = list(machine.states)
+            states[source_index] = replace(source, transitions=tuple(transitions))
+            states.append(synthesized_state)
+            candidate = replace(machine, states=tuple(states))
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            yielded += 1
+            yield "synthesize-constant-return", candidate
+            if yielded >= proposal_budget:
+                return
+
+
 def _sample_global(
     machine: MachineAutomaton,
     isa: InstructionSet,
@@ -1418,6 +1502,13 @@ class GlobalSearchResult:
     state_transform_move: str | None = None
     state_transform_states_added: int = 0
     state_transform_states_removed: int = 0
+    state_synthesis_proposals: int = 0
+    state_synthesis_verification_attempts: int = 0
+    state_synthesis_verified_candidates: int = 0
+    state_synthesis_improvements: int = 0
+    state_synthesis_applied: bool = False
+    state_synthesis_move: str | None = None
+    state_synthesis_states_added: int = 0
     verification_step_cache_enabled: bool = False
     verification_step_cache_hits: int = 0
     verification_step_cache_misses: int = 0
@@ -1490,6 +1581,10 @@ def optimize_automaton_global(
     simplify_cfg: bool = True,
     transition_table_proposal_budget: int = 0,
     state_transform_proposal_budget: int = 0,
+    state_synthesis_proposal_budget: int = 0,
+    max_candidate_states: int = 64,
+    max_synthesized_state_instructions: int = 8,
+    max_synthesized_state_output_slots: int = 8,
     cache_finite_verification_steps: bool = False,
     cache_finite_verification_traces: bool = False,
 ) -> GlobalSearchResult:
@@ -1513,7 +1608,13 @@ def optimize_automaton_global(
     blocks, merging identical states, and cloning shared states for one incoming
     edge. State transforms are accepted only when ``VERIFIED`` and strictly
     cheaper; equal-cost shape-only changes are rejected, so splitting needs a
-    real configured cost improvement.
+    real configured cost improvement. A separate, opt-in
+    ``state_synthesis_proposal_budget`` enables a first bounded synthesis rule:
+    factor a terminal row returning only immediates into a newly created,
+    zero-parameter constant-return state. Each proposal adds at most one state;
+    ``max_candidate_states``, ``max_synthesized_state_instructions``, and
+    ``max_synthesized_state_output_slots`` cap its shape. These proposals also
+    require whole-FSM ``VERIFIED`` and a strict cost improvement.
 
     ``cache_finite_verification_steps=True`` enables a bounded run-local cache
     of exact per-block transition results. Separately,
@@ -1536,16 +1637,17 @@ def optimize_automaton_global(
     annealing; when omitted, ``final_temperature`` defaults to one tenth of the
     initial temperature. A changing temperature is a search heuristic, not a
     stationary MCMC chain. If ``on_step`` is provided, it receives the full
-    MCMC proposal stream and any enabled CFG-shape/state-transform proposals
-    appended after the chain; post-search events have no temperature. ``on_best`` receives
+    MCMC proposal stream and any enabled CFG-shape, state-transform, and
+    state-synthesis proposals appended after the chain; post-search events have
+    no temperature. ``on_best`` receives
     only strict cost improvements that passed the proof gate, including any
     accepted shape rewrite. If both callbacks are supplied, both streams are
     emitted; neither callback stores a trace unless the caller does so.
 
     Returned timings split total wall time into search/setup/cost work and time
     spent in proof checks. The seed check, CFG simplification, and optional
-    transition-table and state-transform proposals are included in
-    ``verification_time_seconds`` and ``verification_attempts``. MCMC proposal
+    transition-table, state-transform, and state-synthesis proposals are included
+    in ``verification_time_seconds`` and ``verification_attempts``. MCMC proposal
     proof statistics remain separate from the post-search proposal counts.
     """
     started_at = time.perf_counter()
@@ -1574,6 +1676,30 @@ def optimize_automaton_global(
         or state_transform_proposal_budget < 0
     ):
         raise ValueError("state_transform_proposal_budget must be a non-negative integer")
+    if (
+        not isinstance(state_synthesis_proposal_budget, int)
+        or isinstance(state_synthesis_proposal_budget, bool)
+        or state_synthesis_proposal_budget < 0
+    ):
+        raise ValueError("state_synthesis_proposal_budget must be a non-negative integer")
+    for cap_name, cap_value in (
+        ("max_candidate_states", max_candidate_states),
+        ("max_synthesized_state_instructions", max_synthesized_state_instructions),
+        ("max_synthesized_state_output_slots", max_synthesized_state_output_slots),
+    ):
+        if (
+            not isinstance(cap_value, int)
+            or isinstance(cap_value, bool)
+            or cap_value < 1
+        ):
+            raise ValueError(f"{cap_name} must be a positive integer")
+    if (
+        state_synthesis_proposal_budget
+        and len(ir.states) > max_candidate_states
+    ):
+        raise ValueError(
+            "initial automaton exceeds max_candidate_states for state synthesis"
+        )
     if extra_params < 0 or extra_instruction_slots < 0:
         raise ValueError("extra parameter and instruction-slot counts must be non-negative")
     if not math.isfinite(temperature) or temperature <= 0:
@@ -2106,6 +2232,25 @@ def optimize_automaton_global(
                 )
                 continue
 
+            if (
+                state_synthesis_proposal_budget
+                and len(candidate.states) > max_candidate_states
+            ):
+                changes = (
+                    _describe_machine_changes(transform_base, candidate)
+                    if on_step is not None
+                    else ()
+                )
+                report_shape_step(
+                    iterations + cfg_shape_proposals + proposal_index,
+                    move,
+                    changes,
+                    "over-budget",
+                    candidate,
+                    detail="candidate exceeds max_candidate_states",
+                )
+                continue
+
             if candidate == transform_base:
                 report_shape_step(
                     iterations + cfg_shape_proposals + proposal_index,
@@ -2200,6 +2345,152 @@ def optimize_automaton_global(
                 is_new_best=is_new_best,
             )
 
+    state_synthesis_proposals = 0
+    state_synthesis_verification_attempts = 0
+    state_synthesis_verified_candidates = 0
+    state_synthesis_improvements = 0
+    state_synthesis_applied = False
+    state_synthesis_move: str | None = None
+    state_synthesis_states_added = 0
+    if state_synthesis_proposal_budget:
+        synthesis_base = best
+        for proposal_index, (move, proposed) in enumerate(
+            _synthesize_constant_return_candidates(
+                synthesis_base,
+                search_isa,
+                constants_by_value,
+                proposal_budget=state_synthesis_proposal_budget,
+                max_candidate_states=max_candidate_states,
+                max_state_instructions=max_synthesized_state_instructions,
+                max_state_output_slots=max_synthesized_state_output_slots,
+            ),
+            start=1,
+        ):
+            state_synthesis_proposals += 1
+            candidate = proposed
+            try:
+                candidate.validate(search_isa)
+                if simplify_cfg:
+                    candidate = _simplify_machine_cfg(candidate, search_isa)
+                candidate.validate(search_isa)
+            except (TypeError, ValueError, IndexError) as exc:
+                changes = (
+                    _describe_machine_changes(synthesis_base, candidate)
+                    if on_step is not None
+                    else ()
+                )
+                report_shape_step(
+                    iterations
+                    + cfg_shape_proposals
+                    + state_transform_proposals
+                    + proposal_index,
+                    move,
+                    changes,
+                    "invalid",
+                    candidate,
+                    detail=str(exc),
+                )
+                continue
+
+            if candidate == synthesis_base:
+                report_shape_step(
+                    iterations
+                    + cfg_shape_proposals
+                    + state_transform_proposals
+                    + proposal_index,
+                    move,
+                    (),
+                    "no-op",
+                    candidate,
+                    detail="CFG simplification removed the synthesized state",
+                )
+                continue
+
+            verification_started_at = time.perf_counter()
+            verification = verify_automaton_candidate(
+                ir,
+                candidate,
+                search_isa,
+                max_exhaustive_bits=max_exhaustive_bits,
+                random_trials=random_trials,
+                max_product_states=max_product_states,
+                formal_checker=formal_checker,
+                seed=seed,
+                _step_cache=step_cache,
+            )
+            verification_time_seconds += time.perf_counter() - verification_started_at
+            verification_attempts += 1
+            state_synthesis_verification_attempts += 1
+            if verification.status is not VerificationStatus.VERIFIED:
+                changes = (
+                    _describe_machine_changes(synthesis_base, candidate)
+                    if on_step is not None
+                    else ()
+                )
+                report_shape_step(
+                    iterations
+                    + cfg_shape_proposals
+                    + state_transform_proposals
+                    + proposal_index,
+                    move,
+                    changes,
+                    verification.status.value,
+                    candidate,
+                    verification=verification,
+                    detail=verification.detail,
+                )
+                continue
+
+            state_synthesis_verified_candidates += 1
+            candidate_cost = _candidate_cost(
+                candidate,
+                search_isa,
+                cost_inputs,
+                active_cost_model,
+            )
+            if not math.isfinite(candidate_cost):
+                outcome = "over-budget"
+                detail = "cost is infinite or the trace exceeded its configured limit"
+                is_new_best = False
+            elif candidate_cost < best_cost:
+                outcome = "accepted"
+                detail = ""
+                is_new_best = True
+                state_synthesis_improvements += 1
+                state_synthesis_applied = True
+                state_synthesis_move = move
+                state_synthesis_states_added = max(
+                    0,
+                    len(candidate.states) - len(synthesis_base.states),
+                )
+                best = candidate
+                best_cost = candidate_cost
+                best_verification = verification
+            else:
+                outcome = "rejected"
+                detail = "verified candidate did not strictly improve best cost"
+                is_new_best = False
+
+            changes = (
+                _describe_machine_changes(synthesis_base, candidate)
+                if on_step is not None or (is_new_best and on_best is not None)
+                else ()
+            )
+            report_shape_step(
+                iterations
+                + cfg_shape_proposals
+                + state_transform_proposals
+                + proposal_index,
+                move,
+                changes,
+                outcome,
+                candidate,
+                verification=verification,
+                candidate_cost=candidate_cost,
+                detail=detail,
+                is_new_best=is_new_best,
+            )
+
     total_time_seconds = time.perf_counter() - started_at
     return GlobalSearchResult(
         best_machine=best,
@@ -2242,6 +2533,13 @@ def optimize_automaton_global(
         state_transform_move=state_transform_move,
         state_transform_states_added=state_transform_states_added,
         state_transform_states_removed=state_transform_states_removed,
+        state_synthesis_proposals=state_synthesis_proposals,
+        state_synthesis_verification_attempts=state_synthesis_verification_attempts,
+        state_synthesis_verified_candidates=state_synthesis_verified_candidates,
+        state_synthesis_improvements=state_synthesis_improvements,
+        state_synthesis_applied=state_synthesis_applied,
+        state_synthesis_move=state_synthesis_move,
+        state_synthesis_states_added=state_synthesis_states_added,
         verification_step_cache_enabled=cache_steps_enabled,
         verification_step_cache_hits=step_cache.step_hits if step_cache is not None else 0,
         verification_step_cache_misses=step_cache.step_misses if step_cache is not None else 0,

@@ -150,12 +150,14 @@
 
 **Цель:** выйти за пределы локальных post-search rewrite-ов и фиксированной размерности MCMC, сохранив ограниченное, воспроизводимое пространство кандидатов.
 
+**Статус:** начат первый bounded synthesis slice: `state_synthesis_proposal_budget` может синтезировать отдельный zero-parameter constant-return state для существующего terminal row с immediate payload. Move имеет hard caps на число состояний, инструкций и output slots, и каждый кандидат проходит полный whole-FSM verifier. Остальные семейства синтеза ещё не реализованы.
+
 Этап зависит от этапа 7: сначала нужны измеренная стоимость повторной проверки, корректное отслеживание зависимостей и проверенный fallback. До этого новые move operators могут использовать только полный whole-FSM verifier; ускорение не является основанием ослаблять proof gate.
 
 Порядок усложнения:
 
-1. Задать явную грамматику и hard caps для числа состояний, инструкций на состояние, внутренних параметров, program output-map slots и transition rows; внешний signature остаётся неизменным относительно исходного IR. Сохранять текущую фиксированную конфигурацию как baseline.
-2. Добавить bounded synthesis moves за пределами текущего neighborhood: создавать и удалять состояния, синтезировать содержимое и интерфейс clone-ов (а не только копировать его), менять размер локальных программ и генерировать новые edge payloads/guards. Каждое семейство включать отдельно и с явным proposal budget.
+1. Задать явную грамматику и hard caps для числа состояний, инструкций на состояние, внутренних параметров, program output-map slots и transition rows; внешний signature остаётся неизменным относительно исходного IR. Сохранять текущую фиксированную конфигурацию как baseline. **Частично реализовано для первого move:** `max_candidate_states` ограничивает рост до установленного потолка; `max_synthesized_state_instructions` и `max_synthesized_state_output_slots` ограничивают синтезируемое тело. Этот grammar rule фиксирует новый интерфейс на 0 params и одну terminal row, поэтому его params/row caps заданы структурой, а не настраиваются отдельно.
+2. Добавлять bounded synthesis moves отдельно и с собственным proposal budget. **Первый эксперимент реализован:** `state_synthesis_proposal_budget=N` может вынести существующий terminal edge с all-immediate return tuple в новый zero-parameter state. State contents формируются из уникальных констант в payload, а не копируются с существующего state. Остальные семейства — произвольное создание/удаление и synthesis clone interfaces, рост локальной программы, новые payloads/guards — остаются будущей работой.
 3. Добавить каноникализацию имён/локальных SSA и дедупликацию семантически одинаковых кандидатов, чтобы перестановки имён не расходовали бюджет. Каноникализация сама по себе не доказывает эквивалентность.
 4. Сравнивать новые операторы с этапом 6 на одном наборе seed и одинаковом verifier/search budget; публиковать best cost, diversity, размер графа/программ, proof rate, cache/fallback counts и wall-time.
 
@@ -173,4 +175,4 @@
 
 ## Рекомендуемый ближайший шаг
 
-Этапы 2–6 завершены в описанном экспериментальном объёме. Для этапа 7 реализованы bounded exact-step cache и opt-in cache успешных exhaustive per-input traces с dependency invalidation и полным verifier fallback; дифференциальные тесты и `examples/global_verification_cache_benchmark.py` измеряют корректность и возможный выигрыш на одинаковых кандидатах. Это не кэш универсальных formal-checker obligations; такой reuse остаётся отдельной исследовательской задачей. Следующий продуктовый шаг — начать этап 8 с явных hard caps и одного нового bounded synthesis move, который всегда проходит прежний whole-FSM `VERIFIED` gate; расширение IR/backend’ов перенесено на этап 9.
+Этапы 2–6 завершены в описанном экспериментальном объёме. Для этапа 7 реализованы bounded exact-step cache и opt-in cache успешных exhaustive per-input traces с dependency invalidation и полным verifier fallback; дифференциальные тесты и `examples/global_verification_cache_benchmark.py` измеряют корректность и возможный выигрыш на одинаковых кандидатах. Это не кэш универсальных formal-checker obligations; такой reuse остаётся отдельной исследовательской задачей. Первый этап 8 slice добавил hard caps и bounded synthesis terminal-constant state. Следующий шаг — отдельное family для изменения размера локальной программы или синтеза специализированного clone с regression-кандидатом, недостижимым текущими transforms; новые moves остаются под полным whole-FSM `VERIFIED` gate. Расширение IR/backend’ов перенесено на этап 9.

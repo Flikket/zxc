@@ -168,6 +168,33 @@ def _branching_identity_fsm():
     return ir, isa, candidate, entry, left, right
 
 
+def _conditional_constant_return_ir(width: int = 2, num_outputs: int = 1) -> AutomatonIR:
+    constant_payload = tuple(Immediate(index) for index in range(num_outputs))
+    default_payload = (Register(0),) + (Immediate(0),) * (num_outputs - 1)
+    return AutomatonIR(
+        width=width,
+        num_inputs=1,
+        num_outputs=num_outputs,
+        states=(
+            AutomatonState(
+                "entry",
+                1,
+                1,
+                (),
+                (
+                    Transition(
+                        None,
+                        Condition("EQ", Register(0), Immediate(0)),
+                        constant_payload,
+                    ),
+                    Transition(None, arguments=default_payload),
+                ),
+            ),
+        ),
+        initial_state="entry",
+    )
+
+
 def _inter_block_sum_ir() -> AutomatonIR:
     return AutomatonIR(
         width=4,
@@ -1557,6 +1584,225 @@ class GlobalMachineSearchTests(unittest.TestCase):
         self.assertEqual(result.verification_trace_cache_hits, 0)
         self.assertEqual(result.verification_trace_cache_misses, 0)
         self.assertEqual(result.verification_trace_cache_entries, 0)
+
+    def test_state_synthesis_builds_constant_return_state_under_full_proof(self):
+        # This one-state terminal FSM has no inline/merge/split transform that
+        # can create the new state; synthesis must introduce it from constants.
+        ir = _conditional_constant_return_ir(num_outputs=2)
+        events: list[GlobalSearchStep] = []
+
+        def prefer_synthesized_state(machine, _isa, _inputs):
+            return (
+                0.0
+                if any(state.name.startswith("__zxc_synth_return_") for state in machine.states)
+                else 1.0
+            )
+
+        result = optimize_automaton_global(
+            ir,
+            mini_bitvector_isa(ir.width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            simplify_cfg=False,
+            state_transform_proposal_budget=4,
+            state_synthesis_proposal_budget=1,
+            max_candidate_states=2,
+            max_synthesized_state_instructions=2,
+            max_synthesized_state_output_slots=2,
+            max_exhaustive_bits=2,
+            max_cost_exhaustive_bits=2,
+            cost_model=prefer_synthesized_state,
+            on_step=events.append,
+        )
+
+        self.assertEqual(result.state_transform_proposals, 0)
+        self.assertEqual(result.state_synthesis_proposals, 1)
+        self.assertEqual(result.state_synthesis_verification_attempts, 1)
+        self.assertEqual(result.state_synthesis_verified_candidates, 1)
+        self.assertEqual(result.state_synthesis_improvements, 1)
+        self.assertTrue(result.state_synthesis_applied)
+        self.assertEqual(result.state_synthesis_move, "synthesize-constant-return")
+        self.assertEqual(result.state_synthesis_states_added, 1)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].proposal_kind, "synthesize-constant-return")
+        self.assertEqual(events[0].outcome, "accepted")
+        self.assertTrue(events[0].is_new_best)
+        self.assertIs(events[0].verification.status, VerificationStatus.VERIFIED)
+        self.assertEqual(len(result.best_machine.states), 2)
+        synthesized = result.best_machine.states[-1]
+        self.assertEqual(synthesized.num_params, 0)
+        self.assertEqual(len(synthesized.program.instructions), 2)
+        self.assertEqual(len(synthesized.program.outputs), 2)
+        self.assertEqual(len(synthesized.transitions), 1)
+        self.assertEqual(result.best_machine.num_inputs, ir.num_inputs)
+        self.assertEqual(result.best_machine.num_outputs, ir.num_outputs)
+        self.assertIs(result.best_verification.status, VerificationStatus.VERIFIED)
+        self.assertEqual(result.best_verification.checked_inputs, 1 << ir.width)
+        self.assertLess(result.best_cost, result.initial_cost)
+        lowered = result.to_automaton_ir()
+        for value in range(1 << ir.width):
+            self.assertEqual(
+                result.best_machine.execute(result.isa, (value,)),
+                ir.execute((value,)),
+            )
+            self.assertEqual(lowered.execute((value,)), ir.execute((value,)))
+
+    def test_state_synthesis_hard_caps_bound_growth(self):
+        ir = _conditional_constant_return_ir()
+        result = optimize_automaton_global(
+            ir,
+            mini_bitvector_isa(ir.width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            simplify_cfg=False,
+            state_synthesis_proposal_budget=4,
+            max_candidate_states=1,
+            max_synthesized_state_instructions=1,
+            max_synthesized_state_output_slots=1,
+            max_exhaustive_bits=2,
+        )
+        self.assertEqual(result.state_synthesis_proposals, 0)
+        self.assertEqual(result.state_synthesis_verification_attempts, 0)
+        self.assertFalse(result.state_synthesis_applied)
+        self.assertEqual(len(result.best_machine.states), 1)
+
+        equal_cost = optimize_automaton_global(
+            ir,
+            mini_bitvector_isa(ir.width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            simplify_cfg=False,
+            state_synthesis_proposal_budget=1,
+            max_candidate_states=2,
+            max_synthesized_state_instructions=1,
+            max_synthesized_state_output_slots=1,
+            max_exhaustive_bits=2,
+            cost_model=lambda _machine, _isa, _inputs: 1.0,
+        )
+        self.assertEqual(equal_cost.state_synthesis_verified_candidates, 1)
+        self.assertEqual(equal_cost.state_synthesis_improvements, 0)
+        self.assertFalse(equal_cost.state_synthesis_applied)
+        self.assertEqual(len(equal_cost.best_machine.states), 1)
+
+        multi_output_ir = _conditional_constant_return_ir(num_outputs=2)
+        for instruction_cap, output_cap in ((1, 2), (2, 1)):
+            capped = optimize_automaton_global(
+                multi_output_ir,
+                mini_bitvector_isa(multi_output_ir.width),
+                extra_params=0,
+                extra_instruction_slots=0,
+                iterations=0,
+                gradient_steps=0,
+                simplify_cfg=False,
+                state_synthesis_proposal_budget=2,
+                max_candidate_states=2,
+                max_synthesized_state_instructions=instruction_cap,
+                max_synthesized_state_output_slots=output_cap,
+                max_exhaustive_bits=2,
+            )
+            self.assertEqual(capped.state_synthesis_proposals, 0)
+            self.assertEqual(capped.state_synthesis_verification_attempts, 0)
+            self.assertEqual(len(capped.best_machine.states), 1)
+
+        with self.assertRaisesRegex(ValueError, "max_candidate_states"):
+            optimize_automaton_global(
+                ir,
+                mini_bitvector_isa(ir.width),
+                state_synthesis_proposal_budget=1,
+                max_candidate_states=0,
+            )
+
+        split_ir = AutomatonIR(
+            width=2,
+            num_inputs=1,
+            num_outputs=1,
+            states=(
+                AutomatonState(
+                    "entry",
+                    1,
+                    1,
+                    (),
+                    (
+                        Transition(
+                            "shared",
+                            Condition("EQ", Register(0), Immediate(0)),
+                            (Register(0),),
+                        ),
+                        Transition("shared", arguments=(Register(0),)),
+                    ),
+                ),
+                AutomatonState(
+                    "shared", 1, 1, (), (Transition(None, arguments=(Register(0),)),)
+                ),
+            ),
+            initial_state="entry",
+        )
+        with self.assertRaisesRegex(ValueError, "initial automaton exceeds"):
+            optimize_automaton_global(
+                split_ir,
+                mini_bitvector_isa(split_ir.width),
+                state_synthesis_proposal_budget=1,
+                max_candidate_states=1,
+            )
+
+        capped_transform_events: list[GlobalSearchStep] = []
+        capped_transform = optimize_automaton_global(
+            split_ir,
+            mini_bitvector_isa(split_ir.width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            simplify_cfg=False,
+            state_transform_proposal_budget=1,
+            state_synthesis_proposal_budget=1,
+            max_candidate_states=2,
+            max_exhaustive_bits=2,
+            on_step=capped_transform_events.append,
+        )
+        self.assertEqual(capped_transform.state_transform_proposals, 1)
+        self.assertEqual(capped_transform.state_transform_verification_attempts, 0)
+        self.assertFalse(capped_transform.state_transform_applied)
+        self.assertEqual(len(capped_transform.best_machine.states), 2)
+        self.assertEqual(capped_transform_events[0].proposal_kind, "state-split")
+        self.assertEqual(capped_transform_events[0].outcome, "over-budget")
+
+    def test_state_synthesis_unknown_is_never_accepted(self):
+        ir = _conditional_constant_return_ir(width=64)
+
+        def prefer_synthesized_state(machine, _isa, _inputs):
+            return 0.0 if len(machine.states) > 1 else 1.0
+
+        result = optimize_automaton_global(
+            ir,
+            mini_bitvector_isa(ir.width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            simplify_cfg=False,
+            state_synthesis_proposal_budget=1,
+            max_candidate_states=2,
+            max_synthesized_state_instructions=1,
+            max_synthesized_state_output_slots=1,
+            max_exhaustive_bits=0,
+            max_cost_exhaustive_bits=0,
+            random_trials=0,
+            cost_model=prefer_synthesized_state,
+        )
+        self.assertEqual(result.state_synthesis_proposals, 1)
+        self.assertEqual(result.state_synthesis_verification_attempts, 1)
+        self.assertEqual(result.state_synthesis_verified_candidates, 0)
+        self.assertEqual(result.state_synthesis_improvements, 0)
+        self.assertFalse(result.state_synthesis_applied)
+        self.assertEqual(len(result.best_machine.states), 1)
+        self.assertIs(result.best_verification.status, VerificationStatus.UNKNOWN)
 
     def test_large_domain_remains_unknown_without_a_formal_proof(self):
         ir = AutomatonIR(
