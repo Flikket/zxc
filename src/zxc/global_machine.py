@@ -261,48 +261,88 @@ def _product_trace_matches(
     inputs: Sequence[int],
     max_product_states: int,
 ) -> tuple[bool | None, str]:
+    """Compare function outcomes while letting a returned side stutter.
+
+    Internal block counts are not observable: one machine may reach its return
+    before the other, provided the other eventually returns the same tuple. A
+    repeated product configuration with both sides active means both diverge;
+    with only one side active it proves a termination mismatch.
+    """
     mask = (1 << reference.width) - 1
     external = tuple(int(value) & mask for value in inputs)
     reference_by_name = {state.name: state for state in reference.states}
     candidate_by_name = {state.name: state for state in candidate.states}
-    reference_state = reference.initial_state
-    candidate_state = candidate.initial_state
-    reference_params = tuple(_read_entry(value, external, mask) for value in reference.entry_arguments or ())
-    candidate_params = tuple(_read_entry(value, external, mask) for value in candidate.entry_arguments)
-    seen: set[tuple[str, tuple[int, ...], str, tuple[int, ...]]] = set()
+    reference_state: str | None = reference.initial_state
+    candidate_state: str | None = candidate.initial_state
+    reference_params = tuple(
+        _read_entry(value, external, mask) for value in reference.entry_arguments or ()
+    )
+    candidate_params = tuple(
+        _read_entry(value, external, mask) for value in candidate.entry_arguments
+    )
+    reference_return: tuple[int, ...] | None = None
+    candidate_return: tuple[int, ...] | None = None
+    seen: set[tuple[object, ...]] = set()
 
     for _ in range(max_product_states):
         configuration = (
             reference_state,
             reference_params,
+            reference_return,
             candidate_state,
             candidate_params,
+            candidate_return,
         )
         if configuration in seen:
-            # Both deterministic machines diverge on this input. Their partial
-            # functions agree because neither produces a return value.
-            return True, "both executions enter a repeated product state"
+            if reference_return is None and candidate_return is None:
+                return True, "both executions enter a repeated product state"
+            diverging_side = (
+                "candidate"
+                if reference_return is not None
+                else "reference"
+            )
+            return False, f"{diverging_side} diverges after the other execution returned"
         seen.add(configuration)
 
-        next_reference, reference_payload = _step_reference(
-            reference, reference_state, reference_params
-        )
-        next_candidate, candidate_payload = _step_candidate(
-            candidate, isa, candidate_state, candidate_params
-        )
-        if next_reference is None or next_candidate is None:
-            if next_reference is None and next_candidate is None and reference_payload == candidate_payload:
+        if reference_return is None:
+            if reference_state is None:
+                return False, "reference execution lost its active state"
+            next_reference, reference_payload = _step_reference(
+                reference, reference_state, reference_params
+            )
+            if next_reference is None:
+                reference_state = None
+                reference_params = ()
+                reference_return = reference_payload
+            elif next_reference not in reference_by_name:
+                return False, "reference execution selected an unknown state"
+            else:
+                reference_state = next_reference
+                reference_params = reference_payload
+
+        if candidate_return is None:
+            if candidate_state is None:
+                return False, "candidate execution lost its active state"
+            next_candidate, candidate_payload = _step_candidate(
+                candidate, isa, candidate_state, candidate_params
+            )
+            if next_candidate is None:
+                candidate_state = None
+                candidate_params = ()
+                candidate_return = candidate_payload
+            elif next_candidate not in candidate_by_name:
+                return False, "candidate execution selected an unknown state"
+            else:
+                candidate_state = next_candidate
+                candidate_params = candidate_payload
+
+        if reference_return is not None and candidate_return is not None:
+            if reference_return == candidate_return:
                 return True, "both executions return the same values"
             return False, (
-                f"reference returned {reference_payload} via {next_reference!r}; "
-                f"candidate returned {candidate_payload} via {next_candidate!r}"
+                f"reference returned {reference_return}; "
+                f"candidate returned {candidate_return}"
             )
-        if next_reference not in reference_by_name or next_candidate not in candidate_by_name:
-            return False, "an execution selected an unknown state"
-        reference_state = next_reference
-        candidate_state = next_candidate
-        reference_params = reference_payload
-        candidate_params = candidate_payload
 
     return None, f"product-state exploration exceeded {max_product_states} configurations"
 
@@ -320,10 +360,11 @@ def verify_automaton_candidate(
 ) -> VerificationResult:
     """Compare an ISA-level FSM candidate against the unchanged source IR.
 
-    For each input, a product-state walk detects equal termination, differing
-    return values, one-sided termination, or a repeated pair of states (both
-    machines diverge). Small external input domains are exhaustive. Larger
-    domains are only refuted by random counterexamples; they remain ``UNKNOWN``
+    For each input, a product-state walk lets a returned side stutter until the
+    other returns, then compares values; a repeated product state detects joint
+    divergence or a return-versus-divergence mismatch. Small external input
+    domains are exhaustive. Larger domains are only refuted by random
+    counterexamples; they remain ``UNKNOWN``
     without a caller-supplied formal checker.
     """
     reference.validate()

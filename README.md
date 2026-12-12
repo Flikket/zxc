@@ -187,25 +187,31 @@ and cycles are included.
 
 The result is `VERIFIED` only when Z3 proves the mismatch unreachable/unsatisfiable,
 `REFUTED` when it finds a reachable mismatch, and `UNKNOWN` on timeout, resource
-exhaustion, missing symbolic semantics, or configured encoding limits. A
+exhaustion, missing symbolic semantics, configured encoding limits, or a
+reachable one-sided return in a cyclic CFG whose termination equivalence is not
+proved. A
 `REFUTED` whole-FSM result currently reports that a counterexample exists but
 does not extract its input tuple. Random tests remain counterexample-finders,
 never proofs. Time and Z3 resource limits are configurable; `max_instructions`,
 `max_state_pairs`, and `max_transition_pairs` cap the Python-side encoding
 before solving.
 
-This first global-search slice holds state names, transition targets, row order,
-and the guard-table shape fixed. Existing guard predicates and their operands,
-block instructions, output maps, entry values, and edge payloads can change.
-It does not yet split/merge states or alter the set/order of transition rows.
+The global search keeps state names/count, transition-row count/order, and the
+guard-table shape fixed, but can retarget an existing row to a compatible state
+or directly to `return`. Guard predicates and operands, block instructions,
+output maps, entry values, and edge payloads can also change. It does not yet
+split/merge states or alter the set/order of transition rows. Cyclic CFGs with a
+reachable one-sided return remain `UNKNOWN` unless finite-input checking finds
+a counterexample; acyclic CFGs can prove equivalent returns reached after
+different numbers of internal blocks.
 `to_automaton_ir()` lowers the built-in mini-ISA operations and boolean gates;
 other ISA plugins can execute/search `MachineAutomaton` directly and need a
 backend-specific lowering for their opcodes.
 
 To run a small deterministic suite covering redundant arithmetic, inter-block
 sum forwarding, a branchy two-bit absolute-value FSM, a six-operation identity
-chain, and a 20-operation four-stage pipeline that lowers to direct parameter
-forwarding, use:
+chain, a 20-operation four-stage pipeline, and a separate proof-gated
+retargeting demo, use:
 
 ```sh
 PYTHONPATH=src python examples/global_benchmarks.py

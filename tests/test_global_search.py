@@ -31,7 +31,11 @@ from zxc import (
     optimize_automaton_global,
     verify_automaton_candidate,
 )
-from zxc.global_search import _candidate_cost
+from zxc.global_search import (
+    _apply_coordinate,
+    _candidate_cost,
+    _mutation_coordinates,
+)
 from zxc.ir import Program
 from zxc.verify import VerificationStatus, all_inputs
 
@@ -451,6 +455,105 @@ class GlobalMachineSearchTests(unittest.TestCase):
         # value is zero; using the InputValue index itself would always take the
         # slow route and produce 1.25 instead.
         self.assertAlmostEqual(cost, 1.0)
+
+    def test_target_retarget_can_skip_work_or_return_early_under_proof_gate(self):
+        width = 4
+        slow_instructions = []
+        current = Register(0)
+        for _ in range(8):
+            add_dst = 1 + len(slow_instructions)
+            slow_instructions.append(
+                IRInstruction("ADD", add_dst, (current, Immediate(3)))
+            )
+            sub_dst = add_dst + 1
+            slow_instructions.append(
+                IRInstruction("SUB", sub_dst, (Register(add_dst), Immediate(3)))
+            )
+            current = Register(sub_dst)
+
+        ir = AutomatonIR(
+            width=width,
+            num_inputs=1,
+            num_outputs=1,
+            states=(
+                AutomatonState(
+                    "entry",
+                    1,
+                    1,
+                    (),
+                    (Transition("slow", arguments=(Register(0),)),),
+                ),
+                AutomatonState(
+                    "slow",
+                    1,
+                    1 + len(slow_instructions),
+                    tuple(slow_instructions),
+                    (Transition(None, arguments=(current,)),),
+                ),
+                AutomatonState(
+                    "fast",
+                    1,
+                    1,
+                    (),
+                    (Transition(None, arguments=(Register(0),)),),
+                ),
+            ),
+            initial_state="entry",
+        )
+        result = optimize_automaton_global(
+            ir,
+            mini_bitvector_isa(width),
+            extra_params=0,
+            extra_instruction_slots=0,
+            iterations=0,
+            gradient_steps=0,
+            max_exhaustive_bits=4,
+            max_cost_exhaustive_bits=4,
+        )
+        initial = result.best_machine
+        coordinates = _mutation_coordinates(initial, result.isa, ())
+        target_coordinate = next(
+            coordinate
+            for coordinate in coordinates
+            if coordinate.kind == "edge_target"
+            and coordinate.state_index == 0
+            and coordinate.edge_index == 0
+        )
+        self.assertIn("fast", target_coordinate.domain)
+        self.assertIn(None, target_coordinate.domain)
+
+        retargeted = _apply_coordinate(initial, target_coordinate, "fast")
+        early_return = _apply_coordinate(initial, target_coordinate, None)
+        isa = result.isa
+        original_state_count = len(initial.states)
+        original_row_counts = tuple(len(state.transitions) for state in initial.states)
+        examples = tuple(all_inputs(1, width))
+
+        for candidate in (retargeted, early_return):
+            candidate.validate(isa)
+            proof = verify_automaton_candidate(
+                ir,
+                candidate,
+                isa,
+                max_exhaustive_bits=4,
+            )
+            self.assertIs(proof.status, VerificationStatus.VERIFIED)
+            self.assertEqual(len(candidate.states), original_state_count)
+            self.assertEqual(
+                tuple(len(state.transitions) for state in candidate.states),
+                original_row_counts,
+            )
+            for values in examples:
+                self.assertEqual(candidate.execute(isa, values), ir.execute(values))
+
+        retargeted_cost = _candidate_cost(
+            retargeted, isa, examples, GlobalCostModel()
+        )
+        early_return_cost = _candidate_cost(
+            early_return, isa, examples, GlobalCostModel()
+        )
+        self.assertLess(retargeted_cost, result.initial_cost)
+        self.assertLess(early_return_cost, retargeted_cost)
 
     def test_large_domain_remains_unknown_without_a_formal_proof(self):
         ir = AutomatonIR(

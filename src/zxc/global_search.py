@@ -560,6 +560,23 @@ def _mutation_coordinates(
             + [Immediate(value) for value in constants]
         )
         for edge_index, edge in enumerate(state.transitions):
+            compatible_targets: tuple[object, ...] = tuple(
+                target.name
+                for target in machine.states
+                if len(edge.arguments) == target.num_params
+            )
+            if len(edge.arguments) == machine.num_outputs:
+                compatible_targets += (None,)
+            if len(compatible_targets) > 1:
+                coordinates.append(
+                    _MutationCoordinate(
+                        "edge_target",
+                        compatible_targets,
+                        state_index,
+                        edge_index=edge_index,
+                    )
+                )
+
             if edge.condition is not None:
                 if len(condition_names) > 1:
                     coordinates.append(
@@ -623,6 +640,8 @@ def _coordinate_value(machine: MachineAutomaton, coordinate: _MutationCoordinate
     if coordinate.kind == "program_output":
         return state.program.outputs[coordinate.instruction_index]
     edge = state.transitions[coordinate.edge_index]
+    if coordinate.kind == "edge_target":
+        return edge.target
     if coordinate.kind == "condition_opcode":
         return edge.condition.opcode
     if coordinate.kind == "condition_lhs":
@@ -668,7 +687,15 @@ def _apply_coordinate(
 
     transitions = list(state.transitions)
     edge = transitions[coordinate.edge_index]
-    if coordinate.kind == "condition_opcode":
+    if coordinate.kind == "edge_target":
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"invalid transition target {value!r}")
+        transitions[coordinate.edge_index] = Transition(
+            value,
+            edge.condition,
+            edge.arguments,
+        )
+    elif coordinate.kind == "condition_opcode":
         condition = Condition(str(value), edge.condition.lhs, edge.condition.rhs)
         transitions[coordinate.edge_index] = Transition(edge.target, condition, edge.arguments)
     elif coordinate.kind == "condition_lhs":
@@ -896,10 +923,11 @@ def optimize_automaton_global(
 
     The source IR is never modified. All blocks share a fixed number of
     search-only parameter slots; their incoming edge arguments, local SSA
-    programs, output maps, guards, and payloads are part of one MCMC candidate.
-    Candidate acceptance always uses the whole-automaton verifier, never a
-    per-block proof. The control-flow targets and guard-table shape are fixed in
-    this first global-search slice; edge values and guard expressions can vary.
+    programs, output maps, guards, transition targets, and payloads are part of
+    one MCMC candidate. Candidate acceptance always uses the whole-automaton
+    verifier, never a per-block proof. State names/count and transition-row
+    count/order stay fixed; targets may change to compatible existing states or
+    to return, while the guard-table shape is preserved.
 
     Small finite input domains are proved exhaustively. On larger domains,
     candidates are accepted only if ``formal_checker`` supplies a proof. If

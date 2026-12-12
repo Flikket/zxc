@@ -1,7 +1,7 @@
 """Small deterministic FSM examples for exercising the global ISA search.
 
-Includes a six-operation cancellable arithmetic chain and a four-block,
-twenty-operation identity pipeline that lowers to direct parameter forwarding.
+Includes a six-operation cancellable arithmetic chain, a four-block,
+twenty-operation identity pipeline, and a proof-gated target-retargeting demo.
 
 Run from the repository root with:
 
@@ -20,6 +20,7 @@ from zxc import (
     AutomatonIR,
     AutomatonState,
     Condition,
+    GlobalCostModel,
     Immediate,
     IRInstruction,
     Register,
@@ -27,7 +28,9 @@ from zxc import (
     VerificationStatus,
     mini_bitvector_isa,
     optimize_automaton_global,
+    verify_automaton_candidate,
 )
+from zxc.global_search import _candidate_cost
 from zxc.verify import all_inputs
 
 
@@ -373,6 +376,106 @@ def run_benchmark(benchmark: Benchmark, *, trace: bool = False) -> None:
     print("\n".join(_format_source_ir(candidate_ir)))
 
 
+def run_target_retargeting_demo() -> None:
+    """Show a proof-gated retarget around an expensive, redundant block."""
+    width = 4
+    instructions: list[IRInstruction] = []
+    current = Register(0)
+    for _ in range(8):
+        add_dst = 1 + len(instructions)
+        instructions.append(IRInstruction("ADD", add_dst, (current, Immediate(3))))
+        sub_dst = add_dst + 1
+        instructions.append(
+            IRInstruction("SUB", sub_dst, (Register(add_dst), Immediate(3)))
+        )
+        current = Register(sub_dst)
+
+    ir = AutomatonIR(
+        width=width,
+        num_inputs=1,
+        num_outputs=1,
+        states=(
+            AutomatonState(
+                "entry", 1, 1, (), (Transition("slow", arguments=(Register(0),)),)
+            ),
+            AutomatonState(
+                "slow",
+                1,
+                1 + len(instructions),
+                tuple(instructions),
+                (Transition(None, arguments=(current,)),),
+            ),
+            AutomatonState(
+                "fast",
+                1,
+                1,
+                (),
+                (Transition(None, arguments=(Register(0),)),),
+            ),
+        ),
+        initial_state="entry",
+    )
+    isa = mini_bitvector_isa(width)
+    baseline = optimize_automaton_global(
+        ir,
+        isa,
+        extra_params=0,
+        extra_instruction_slots=0,
+        iterations=0,
+        gradient_steps=0,
+        max_exhaustive_bits=4,
+        max_cost_exhaustive_bits=4,
+    )
+
+    states = list(baseline.best_machine.states)
+    entry = states[0]
+    old_edge = entry.transitions[0]
+    states[0] = replace(
+        entry,
+        transitions=(Transition("fast", old_edge.condition, old_edge.arguments),),
+    )
+    retargeted = replace(baseline.best_machine, states=tuple(states))
+    proof = verify_automaton_candidate(
+        ir,
+        retargeted,
+        baseline.isa,
+        max_exhaustive_bits=4,
+    )
+    if proof.status is not VerificationStatus.VERIFIED:
+        raise RuntimeError(f"retargeted route was not proved: {proof.detail}")
+
+    examples = tuple(all_inputs(ir.num_inputs, ir.width))
+    retargeted_cost = _candidate_cost(
+        retargeted, baseline.isa, examples, GlobalCostModel()
+    )
+    baseline_states = {state.name: state for state in baseline.best_machine.states}
+    retargeted_states = {state.name: state for state in retargeted.states}
+    baseline_path_instructions = sum(
+        len(baseline_states[name].program.instructions) for name in ("entry", "slow")
+    )
+    retargeted_path_instructions = sum(
+        len(retargeted_states[name].program.instructions) for name in ("entry", "fast")
+    )
+    state_count = len(baseline.best_machine.states)
+    row_counts = tuple(len(state.transitions) for state in baseline.best_machine.states)
+    if state_count != len(retargeted.states) or row_counts != tuple(
+        len(state.transitions) for state in retargeted.states
+    ):
+        raise AssertionError("retargeting changed the CFG shape")
+    if retargeted_cost >= baseline.initial_cost:
+        raise AssertionError("retargeting did not improve the model cost")
+
+    print("\n=== target-retargeting-demo ===")
+    print("Redirect entry -> slow to entry -> fast; the slow block has 16 cancelling ALU ops.")
+    print(
+        f"proof={proof.status.value}; states={state_count}; rows={row_counts}; "
+        f"path instructions {baseline_path_instructions} -> "
+        f"{retargeted_path_instructions}; model cost "
+        f"{baseline.initial_cost:.3f} -> {retargeted_cost:.3f}"
+    )
+    print("The cost is an abstract model score, not measured runtime.")
+
+
 def all_benchmarks() -> tuple[Benchmark, ...]:
     """Return the deterministic suite shared by demos and native reports."""
     return (
@@ -414,6 +517,7 @@ def main() -> None:
                 )
             benchmark = replace(benchmark, iterations=traced_iterations)
         run_benchmark(benchmark, trace=tracing)
+    run_target_retargeting_demo()
 
 
 if __name__ == "__main__":

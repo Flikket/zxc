@@ -182,13 +182,14 @@ class Z3BitVectorChecker:
         candidate: MachineAutomaton,
         isa: InstructionSet,
     ) -> VerificationResult:
-        """Prove equivalence of two complete deterministic FSMs, including loops.
+        """Prove equivalence of two deterministic FSMs, including branch guards.
 
-        The relation contains pairs of current states and their local parameter
-        vectors. A bad state is reachable exactly when one side returns alone,
-        or both return different values. An unreachable bad state proves that
-        both machines either return the same tuple or both diverge for every
-        input.
+        For acyclic control graphs, a completed side stutters while the other
+        runs, so different internal block counts are allowed. With cycles, a
+        reachable one-sided return is conservatively ``UNKNOWN`` unless a
+        finite-input check already refuted it; Spacer still proves aligned
+        returns and matching divergence without confusing a timing difference
+        for an output counterexample.
         """
         try:
             z3 = _load_z3()
@@ -202,22 +203,18 @@ class Z3BitVectorChecker:
             ):
                 return _unknown("automaton signature or bit width does not match")
 
-            expanded_instruction_count = sum(
-                len(ref_state.instructions) * len(candidate.states)
-                for ref_state in reference.states
-            ) + sum(
-                len(cand_state.program.instructions) * len(reference.states)
-                for cand_state in candidate.states
-            )
-            if expanded_instruction_count > self.max_instructions:
-                return _unknown(
-                    f"SMT encoding expands to {expanded_instruction_count} instructions; "
-                    f"limit is {self.max_instructions}"
-                )
-
             ref_by_name = {state.name: state for state in reference.states}
             cand_by_name = {state.name: state for state in candidate.states}
-            state_pairs = len(ref_by_name) * len(cand_by_name)
+            allow_stuttering = _control_graph_is_acyclic(
+                reference.states, reference.initial_state
+            ) and _control_graph_is_acyclic(candidate.states, candidate.initial_state)
+            ref_controls: tuple[str | None, ...] = tuple(ref_by_name)
+            cand_controls: tuple[str | None, ...] = tuple(cand_by_name)
+            if allow_stuttering:
+                ref_controls += (None,)
+                cand_controls += (None,)
+
+            state_pairs = len(ref_controls) * len(cand_controls)
             if state_pairs > self.max_state_pairs:
                 return _unknown(
                     f"SMT encoding needs {state_pairs} state pairs; limit is "
@@ -228,10 +225,28 @@ class Z3BitVectorChecker:
                 for ref_state in reference.states
                 for cand_state in candidate.states
             )
+            if allow_stuttering:
+                transition_pairs += sum(
+                    len(state.transitions) for state in reference.states
+                ) + sum(len(state.transitions) for state in candidate.states)
             if transition_pairs > self.max_transition_pairs:
                 return _unknown(
                     f"SMT encoding needs {transition_pairs} transition pairs; limit is "
                     f"{self.max_transition_pairs}"
+                )
+
+            ref_factor = len(candidate.states) + int(allow_stuttering)
+            cand_factor = len(reference.states) + int(allow_stuttering)
+            expanded_instruction_count = sum(
+                len(state.instructions) * ref_factor for state in reference.states
+            ) + sum(
+                len(state.program.instructions) * cand_factor
+                for state in candidate.states
+            )
+            if expanded_instruction_count > self.max_instructions:
+                return _unknown(
+                    f"SMT encoding expands to {expanded_instruction_count} instructions; "
+                    f"limit is {self.max_instructions}"
                 )
 
             prefix = f"zxc_smt_{next(_NAMESPACES)}_fsm"
@@ -239,18 +254,32 @@ class Z3BitVectorChecker:
             _configure_solver(fixedpoint, self, engine="spacer")
             bad = z3.Function(f"{prefix}_bad", z3.BoolSort())
             fixedpoint.register_relation(bad)
+            misaligned = None
+            if not allow_stuttering:
+                misaligned = z3.Function(f"{prefix}_misaligned", z3.BoolSort())
+                fixedpoint.register_relation(misaligned)
 
-            relation_by_pair: dict[tuple[str, str], Any] = {}
-            for ref_index, ref_state in enumerate(reference.states):
-                for cand_index, cand_state in enumerate(candidate.states):
-                    arity = ref_state.num_params + cand_state.num_params
-                    sorts = (z3.BitVecSort(reference.width),) * arity
+            relation_by_pair: dict[tuple[str | None, str | None], Any] = {}
+            bitvec_sort = z3.BitVecSort(reference.width)
+            for ref_index, ref_name in enumerate(ref_controls):
+                ref_params = (
+                    reference.num_outputs
+                    if ref_name is None
+                    else ref_by_name[ref_name].num_params
+                )
+                for cand_index, cand_name in enumerate(cand_controls):
+                    cand_params = (
+                        candidate.num_outputs
+                        if cand_name is None
+                        else cand_by_name[cand_name].num_params
+                    )
+                    sorts = (bitvec_sort,) * (ref_params + cand_params)
                     relation = z3.Function(
                         f"{prefix}_reach_{ref_index}_{cand_index}",
                         *sorts,
                         z3.BoolSort(),
                     )
-                    relation_by_pair[(ref_state.name, cand_state.name)] = relation
+                    relation_by_pair[(ref_name, cand_name)] = relation
                     fixedpoint.register_relation(relation)
 
             input_vars = tuple(
@@ -272,66 +301,148 @@ class Z3BitVectorChecker:
             )
             fixedpoint.rule(initial_head, z3.BoolVal(True))
 
-            for ref_index, ref_state in enumerate(reference.states):
-                for cand_index, cand_state in enumerate(candidate.states):
+            for ref_index, ref_name in enumerate(ref_controls):
+                ref_state = ref_by_name.get(ref_name) if ref_name is not None else None
+                for cand_index, cand_name in enumerate(cand_controls):
+                    cand_state = cand_by_name.get(cand_name) if cand_name is not None else None
+                    if ref_state is None and cand_state is None:
+                        continue
                     pair_prefix = f"{prefix}_pair_{ref_index}_{cand_index}"
+                    ref_arity = (
+                        reference.num_outputs
+                        if ref_state is None
+                        else ref_state.num_params
+                    )
+                    cand_arity = (
+                        candidate.num_outputs
+                        if cand_state is None
+                        else cand_state.num_params
+                    )
                     ref_vars = tuple(
                         z3.BitVec(f"{pair_prefix}_r_{index}", reference.width)
-                        for index in range(ref_state.num_params)
+                        for index in range(ref_arity)
                     )
                     cand_vars = tuple(
                         z3.BitVec(f"{pair_prefix}_c_{index}", reference.width)
-                        for index in range(cand_state.num_params)
+                        for index in range(cand_arity)
                     )
                     _declare_vars(fixedpoint, (*ref_vars, *cand_vars))
                     current = _relation_call(
-                        relation_by_pair[(ref_state.name, cand_state.name)],
+                        relation_by_pair[(ref_name, cand_name)],
                         (*ref_vars, *cand_vars),
                     )
-                    ref_edges = _symbolic_reference_edges(z3, ref_state, ref_vars, reference.width)
+
+                    if ref_state is None:
+                        assert cand_state is not None
+                        cand_edges = _symbolic_candidate_edges(
+                            z3, cand_state, cand_vars, isa, reference.width
+                        )
+                        for cand_edge, cand_path, cand_values in cand_edges:
+                            body = z3.And(current, cand_path)
+                            if cand_edge.target is None:
+                                mismatch = z3.Or(
+                                    *(left != right for left, right in zip(ref_vars, cand_values))
+                                )
+                                fixedpoint.rule(bad(), z3.And(body, mismatch))
+                            else:
+                                next_head = _relation_call(
+                                    relation_by_pair[(None, cand_edge.target)],
+                                    (*ref_vars, *cand_values),
+                                )
+                                fixedpoint.rule(next_head, body)
+                        continue
+
+                    if cand_state is None:
+                        ref_edges = _symbolic_reference_edges(
+                            z3, ref_state, ref_vars, reference.width
+                        )
+                        for ref_edge, ref_path, ref_values in ref_edges:
+                            body = z3.And(current, ref_path)
+                            if ref_edge.target is None:
+                                mismatch = z3.Or(
+                                    *(left != right for left, right in zip(ref_values, cand_vars))
+                                )
+                                fixedpoint.rule(bad(), z3.And(body, mismatch))
+                            else:
+                                next_head = _relation_call(
+                                    relation_by_pair[(ref_edge.target, None)],
+                                    (*ref_values, *cand_vars),
+                                )
+                                fixedpoint.rule(next_head, body)
+                        continue
+
+                    ref_edges = _symbolic_reference_edges(
+                        z3, ref_state, ref_vars, reference.width
+                    )
                     cand_edges = _symbolic_candidate_edges(
                         z3, cand_state, cand_vars, isa, reference.width
                     )
-
                     for ref_edge, ref_path, ref_values in ref_edges:
                         for cand_edge, cand_path, cand_values in cand_edges:
                             body = z3.And(current, ref_path, cand_path)
-                            if ref_edge.target is None or cand_edge.target is None:
-                                if ref_edge.target is not None or cand_edge.target is not None:
-                                    fixedpoint.rule(bad(), body)
-                                else:
-                                    mismatch = z3.Or(
-                                        *(left != right for left, right in zip(ref_values, cand_values))
-                                    )
-                                    fixedpoint.rule(bad(), z3.And(body, mismatch))
-                                continue
-
-                            next_head = _relation_call(
-                                relation_by_pair[(ref_edge.target, cand_edge.target)],
-                                (*ref_values, *cand_values),
-                            )
-                            fixedpoint.rule(next_head, body)
+                            ref_done = ref_edge.target is None
+                            cand_done = cand_edge.target is None
+                            if ref_done and cand_done:
+                                mismatch = z3.Or(
+                                    *(left != right for left, right in zip(ref_values, cand_values))
+                                )
+                                fixedpoint.rule(bad(), z3.And(body, mismatch))
+                            elif ref_done and allow_stuttering:
+                                next_head = _relation_call(
+                                    relation_by_pair[(None, cand_edge.target)],
+                                    (*ref_values, *cand_values),
+                                )
+                                fixedpoint.rule(next_head, body)
+                            elif cand_done and allow_stuttering:
+                                next_head = _relation_call(
+                                    relation_by_pair[(ref_edge.target, None)],
+                                    (*ref_values, *cand_values),
+                                )
+                                fixedpoint.rule(next_head, body)
+                            elif ref_done or cand_done:
+                                assert misaligned is not None
+                                fixedpoint.rule(misaligned(), body)
+                            else:
+                                next_head = _relation_call(
+                                    relation_by_pair[(ref_edge.target, cand_edge.target)],
+                                    (*ref_values, *cand_values),
+                                )
+                                fixedpoint.rule(next_head, body)
 
             outcome = fixedpoint.query(bad())
-            if outcome == z3.unsat:
-                return VerificationResult(
-                    VerificationStatus.VERIFIED,
-                    0,
-                    detail=(
-                        "Z3 Spacer proved whole-automaton equivalence by unbounded "
-                        "product-state reachability"
-                    ),
-                )
             if outcome == z3.sat:
                 return VerificationResult(
                     VerificationStatus.REFUTED,
                     0,
                     detail=(
-                        "Z3 Spacer reached an inequivalent return; a counterexample exists "
+                        "Z3 Spacer reached different return values; a counterexample exists "
                         "(the input witness is not extracted)"
                     ),
                 )
-            return _unknown(f"Z3 Spacer returned unknown: {fixedpoint.reason_unknown()}")
+            if outcome != z3.unsat:
+                return _unknown(f"Z3 Spacer returned unknown: {fixedpoint.reason_unknown()}")
+
+            if not allow_stuttering:
+                assert misaligned is not None
+                termination_outcome = fixedpoint.query(misaligned())
+                if termination_outcome == z3.sat:
+                    return _unknown(
+                        "a one-sided return is reachable in a cyclic control graph; "
+                        "termination equivalence was not proved"
+                    )
+                if termination_outcome != z3.unsat:
+                    return _unknown(
+                        f"Z3 Spacer returned unknown: {fixedpoint.reason_unknown()}"
+                    )
+
+            return VerificationResult(
+                VerificationStatus.VERIFIED,
+                0,
+                detail=(
+                    "Z3 Spacer proved whole-automaton equivalence by unbounded "
+                    "product-state reachability"
+                ),
+            )
         except _UnsupportedSymbolicSemantics as exc:
             return _unknown(str(exc))
         except Exception as exc:  # keep optional-backend failures fail-closed
@@ -370,6 +481,44 @@ def _declare_vars(fixedpoint: Any, variables: Sequence[Any]) -> None:
 
 def _relation_call(relation: Any, values: Sequence[Any]) -> Any:
     return relation(*values)
+
+
+def _control_graph_is_acyclic(
+    states: Sequence[AutomatonState], initial_state: str
+) -> bool:
+    """Check only the control-flow graph reachable from its entry state."""
+    by_name = {state.name: state for state in states}
+    reachable: set[str] = set()
+    pending = [initial_state]
+    while pending:
+        name = pending.pop()
+        if name in reachable:
+            continue
+        reachable.add(name)
+        pending.extend(
+            edge.target
+            for edge in by_name[name].transitions
+            if edge.target is not None
+        )
+
+    indegree = {name: 0 for name in reachable}
+    for name in reachable:
+        for edge in by_name[name].transitions:
+            if edge.target in reachable:
+                indegree[edge.target] += 1
+    ready = [name for name, degree in indegree.items() if degree == 0]
+    index = 0
+    visited = 0
+    while index < len(ready):
+        name = ready[index]
+        index += 1
+        visited += 1
+        for edge in by_name[name].transitions:
+            if edge.target in indegree:
+                indegree[edge.target] -= 1
+                if indegree[edge.target] == 0:
+                    ready.append(edge.target)
+    return visited == len(reachable)
 
 
 def _bv_constant(z3: Any, value: int, width: int) -> Any:

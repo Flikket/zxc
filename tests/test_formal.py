@@ -197,6 +197,81 @@ class Z3FormalCheckerTests(unittest.TestCase):
         self.assertEqual(len(result.counterexample or ()), 1)
 
     @unittest.skipUnless(_HAS_Z3, "install the optional zxc[smt] dependency")
+    def test_proves_acyclic_fsm_with_early_return(self):
+        width = 32
+        reference = AutomatonIR(
+            width=width,
+            num_inputs=1,
+            num_outputs=1,
+            states=(
+                AutomatonState(
+                    "entry",
+                    1,
+                    1,
+                    (),
+                    (Transition("slow", arguments=(Register(0),)),),
+                ),
+                AutomatonState(
+                    "slow",
+                    1,
+                    1,
+                    (),
+                    (Transition(None, arguments=(Register(0),)),),
+                ),
+            ),
+            initial_state="entry",
+        )
+        isa = mini_bitvector_isa(width)
+        entry = MachineState(
+            "entry",
+            base_num_params=1,
+            num_params=1,
+            program=Program((), (0,)),
+            transitions=(Transition(None, arguments=(Register(0),)),),
+        )
+        slow = MachineState(
+            "slow",
+            base_num_params=1,
+            num_params=1,
+            program=Program((), (0,)),
+            transitions=(Transition(None, arguments=(Register(0),)),),
+        )
+        candidate = MachineAutomaton(
+            width=width,
+            num_inputs=1,
+            num_outputs=1,
+            states=(entry, slow),
+            initial_state="entry",
+            entry_arguments=(InputValue(0),),
+        )
+        checker = Z3BitVectorChecker(timeout_ms=5_000)
+
+        proof = verify_automaton_candidate(
+            reference,
+            candidate,
+            isa,
+            max_exhaustive_bits=0,
+            random_trials=0,
+            formal_checker=checker,
+        )
+        self.assertIs(proof.status, VerificationStatus.VERIFIED)
+
+        wrong_entry = replace(
+            entry,
+            transitions=(Transition(None, arguments=(Immediate(1),)),),
+        )
+        wrong = replace(candidate, states=(wrong_entry, slow))
+        refuted = verify_automaton_candidate(
+            reference,
+            wrong,
+            isa,
+            max_exhaustive_bits=0,
+            random_trials=0,
+            formal_checker=checker,
+        )
+        self.assertIs(refuted.status, VerificationStatus.REFUTED)
+
+    @unittest.skipUnless(_HAS_Z3, "install the optional zxc[smt] dependency")
     def test_proves_branching_fsm_and_refutes_a_rare_guard_mismatch(self):
         reference, candidate = _branching_pair()
         checker = Z3BitVectorChecker(timeout_ms=5_000)
@@ -268,7 +343,29 @@ class Z3FormalCheckerTests(unittest.TestCase):
             random_trials=0,
             formal_checker=checker,
         )
-        self.assertIs(result.status, VerificationStatus.REFUTED)
+        self.assertIs(result.status, VerificationStatus.UNKNOWN)
+        self.assertIn("termination equivalence was not proved", result.detail)
+
+        wrong_return = replace(
+            state,
+            transitions=(
+                Transition(
+                    None,
+                    Condition("EQ", Register(0), Immediate(0)),
+                    (Immediate(1),),
+                ),
+                state.transitions[1],
+            ),
+        )
+        wrong_output = verify_automaton_candidate(
+            reference,
+            replace(candidate, states=(wrong_return,)),
+            isa,
+            max_exhaustive_bits=0,
+            random_trials=0,
+            formal_checker=checker,
+        )
+        self.assertIs(wrong_output.status, VerificationStatus.REFUTED)
 
     @unittest.skipUnless(_HAS_Z3, "install the optional zxc[smt] dependency")
     def test_encoding_limit_is_unknown_not_a_proof(self):
