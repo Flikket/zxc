@@ -23,6 +23,7 @@ from .verify import (
     VerificationStatus,
     verify,
 )
+from .formal import Z3BitVectorChecker
 from .block_optimizer import (
     AutomatonOptimizationResult,
     BlockOptimizationResult,
@@ -78,6 +79,7 @@ __all__ = [
     "VerificationResult",
     "VerificationStatus",
     "X86_64Subset",
+    "Z3BitVectorChecker",
     "bitwise_isa",
     "fit_guide",
     "initialize_guide",

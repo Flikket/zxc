@@ -23,7 +23,7 @@ from .automata import (
     Transition,
 )
 from .ir import Program
-from .isa import Instruction, InstructionSet, Opcode
+from .isa import Instruction, InstructionSet, Opcode, _z3_bitvec_constant
 from .optimizer import CostModel, OptimizationResult, optimize
 from .verify import FormalChecker, FunctionSpec
 
@@ -96,6 +96,55 @@ def _block_oracle(state: AutomatonState, observable: Sequence[int], width: int):
     return oracle
 
 
+def _block_symbolic_oracle(
+    state: AutomatonState, observable: Sequence[int], width: int
+):
+    """Return a lazy Z3 encoding of the original block's observable values."""
+    mask = (1 << width) - 1
+
+    def symbolic_oracle(inputs: Sequence[object], symbolic_width: int) -> tuple[object, ...]:
+        if symbolic_width != width:
+            raise ValueError("symbolic block width does not match its source IR")
+        try:
+            import z3
+        except ImportError as exc:  # pragma: no cover - optional dependency
+            raise RuntimeError("z3-solver is required for symbolic block checking") from exc
+
+        registers: list[object | None] = [None] * state.num_registers
+        for index, value in enumerate(inputs):
+            registers[index] = value
+
+        def read(operand: Operand) -> object:
+            if isinstance(operand, Immediate):
+                return z3.BitVecVal(operand.value & mask, width)
+            value = registers[operand.index]
+            if value is None:
+                raise RuntimeError(f"read of undefined local register r{operand.index}")
+            return value
+
+        for instruction in state.instructions:
+            args = tuple(read(operand) for operand in instruction.operands)
+            if instruction.opcode == "MOV":
+                result = args[0]
+            elif instruction.opcode == "NOT":
+                result = ~args[0]
+            elif instruction.opcode == "ADD":
+                result = args[0] + args[1]
+            elif instruction.opcode == "SUB":
+                result = args[0] - args[1]
+            elif instruction.opcode == "AND":
+                result = args[0] & args[1]
+            elif instruction.opcode == "OR":
+                result = args[0] | args[1]
+            else:  # XOR
+                result = args[0] ^ args[1]
+            registers[instruction.dst] = result
+
+        return tuple(registers[index] for index in observable)
+
+    return symbolic_oracle
+
+
 def _augment_with_constants(
     isa: InstructionSet, state: AutomatonState, width: int
 ) -> tuple[InstructionSet, dict[int, str]]:
@@ -128,6 +177,9 @@ def _augment_with_constants(
                 exact=lambda value=value: value,
                 smooth=lambda _args, bits=bits: bits,
                 latency=0.0,
+                symbolic=lambda _args, result_width, value=value: _z3_bitvec_constant(
+                    value, result_width
+                ),
             )
         )
         constant_names[value] = name
@@ -348,6 +400,7 @@ def optimize_automaton_blocks(
             num_inputs=state.num_params,
             num_outputs=len(observable),
             oracle=_block_oracle(state, observable, ir.width),
+            symbolic_oracle=_block_symbolic_oracle(state, observable, ir.width),
         )
         search_result = optimize(
             seed_program,

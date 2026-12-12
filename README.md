@@ -152,6 +152,48 @@ the source and is trusted by construction if exhaustive proof is unavailable;
 `result.best_verification` exposes the checker status for the returned best
 candidate.
 
+### Optional Z3 bit-vector proof checker
+
+Install the optional dependency with `python -m pip install -e '.[smt]'`, then
+pass one `Z3BitVectorChecker` instance through the existing `formal_checker`
+callback. It works with both straight-line `verify`/`optimize` and whole-FSM
+`verify_automaton_candidate`/`optimize_automaton_global` calls:
+
+```python
+from zxc import (
+    FunctionSpec, Program, Z3BitVectorChecker, mini_bitvector_isa, verify,
+)
+
+isa = mini_bitvector_isa(64)
+reference = Program((isa.make_instruction("ADD", 0, 1),), (2,))
+candidate = Program((isa.make_instruction("ADD", 1, 0),), (2,))
+spec = FunctionSpec.from_program(reference, isa, num_inputs=2)
+checker = Z3BitVectorChecker(timeout_ms=5_000, resource_limit=1_000_000)
+result = verify(
+    candidate, isa, spec, max_exhaustive_bits=0,
+    formal_checker=checker,
+)
+```
+
+For large-domain straight-line SMT proofs, the reference must have a symbolic
+representation; `FunctionSpec.from_program` records it, or callers can supply a
+matching `symbolic_oracle` callback. An arbitrary Python oracle alone cannot be
+translated and therefore yields `UNKNOWN` (small domains can still be checked
+exhaustively). For a custom ISA, every used
+`Opcode` must supply `symbolic` semantics consistent with its exact evaluator.
+The global checker encodes the complete product automaton and asks Z3 Spacer
+whether a mismatch can be reached, so branch ordering, explicit edge arguments,
+and cycles are included.
+
+The result is `VERIFIED` only when Z3 proves the mismatch unreachable/unsatisfiable,
+`REFUTED` when it finds a reachable mismatch, and `UNKNOWN` on timeout, resource
+exhaustion, missing symbolic semantics, or configured encoding limits. A
+`REFUTED` whole-FSM result currently reports that a counterexample exists but
+does not extract its input tuple. Random tests remain counterexample-finders,
+never proofs. Time and Z3 resource limits are configurable; `max_instructions`,
+`max_state_pairs`, and `max_transition_pairs` cap the Python-side encoding
+before solving.
+
 This first global-search slice holds state names, transition targets, row order,
 and the guard-table shape fixed. Existing guard predicates and their operands,
 block instructions, output maps, entry values, and edge payloads can change.
@@ -161,24 +203,52 @@ other ISA plugins can execute/search `MachineAutomaton` directly and need a
 backend-specific lowering for their opcodes.
 
 To run a small deterministic suite covering redundant arithmetic, inter-block
-sum forwarding, and a branchy two-bit absolute-value FSM, use:
+sum forwarding, a branchy two-bit absolute-value FSM, a six-operation identity
+chain, and a 20-operation four-stage pipeline that lowers to direct parameter
+forwarding, use:
 
 ```sh
 PYTHONPATH=src python examples/global_benchmarks.py
 ```
 
-It prints the source FSM, best ISA candidate, abstract latency scores, proof
-counts, and guide losses. These are model scores, not measured runtimes. To see
-all proposals for one case—including rejected/invalid moves and exact field
+It prints the source FSM, best ISA candidate, and lowered candidate IR (with
+NOPs and dead code removed), plus abstract latency scores, proof counts, and
+guide losses. These are model scores, not measured runtimes. To see all
+proposals for one case—including rejected/invalid moves and exact field
 diffs—use, for example:
 
 ```sh
 PYTHONPATH=src python examples/global_benchmarks.py \
-  --trace inter-block-sum-forwarding --trace-limit 250
+  --trace cancellable-arithmetic-chain --trace-limit 10
+```
+
+The larger four-stage pipeline uses 2,000 proposals; its full trace is much
+longer, so redirect it to a file if needed:
+
+```sh
+PYTHONPATH=src python examples/global_benchmarks.py \
+  --trace four-stage-identity-pipeline --trace-limit 2000 > trace.txt
 ```
 
 The Python API offers the same stream through `optimize_automaton_global(...,
 on_step=callback)`; each callback receives a `GlobalSearchStep`.
+
+To compile the baseline and lowered candidate with GCC, exhaustively compare
+native outputs, and write a JSON report containing source/lowered IR, search
+settings, function text size, and repeated runtime measurements on an x86-64
+host (`gcc` and `nm` required), run:
+
+```sh
+PYTHONPATH=src python examples/native_benchmark_report.py \
+  --benchmark four-stage-identity-pipeline --iterations 10000000 --repeats 9 \
+  --output /tmp/zxc-native-report.json
+```
+
+By default, each sample now runs 10 million calls after warm-up. The JSON includes
+per-sample durations plus median/p25/p75/MAD summaries for wall time and thread
+CPU time (which excludes time descheduled by the OS when available). Timing is
+still host-specific; for tighter comparisons, run on an otherwise idle,
+CPU-pinned machine and compare several independent report runs.
 
 ## Straight-line optimizer
 
@@ -194,10 +264,11 @@ print(result.best_program.format(isa, 2, ["a", "b"]))
 assembly = X86_64Subset().emit_program(result.best_program, isa, 2, "xor_fn")
 ```
 
-Every opcode provides exact semantics and may provide a smooth surrogate. The
-surrogate only guides proposals; accepted MCMC states must pass the hard
-verifier. The default search objective is critical-path latency with unlimited
-registers and issue width. A finite `max_slots` bounds search size; this is not a
+Every opcode provides exact semantics and may provide smooth and/or symbolic
+semantics. The smooth surrogate only guides proposals; accepted MCMC states
+must pass the hard verifier. The default search objective is critical-path
+latency with unlimited registers and issue width. A finite `max_slots` bounds
+search size; this is not a
 modeled register limit.
 
 The verifier exhaustively checks small input domains. Passing random tests on a
@@ -206,5 +277,6 @@ equivalence. This is a heuristic optimizer: correctness of returned code is
 guarded, but near-optimality is not guaranteed.
 
 See [the design note](docs/optimizer-design.md) for assumptions and current
-limits. Memory and side effects, plus transformations that split, merge, or
+limits, and the [development roadmap (in Russian)](docs/roadmap.md) for proposed
+milestones. Memory and side effects, plus transformations that split, merge, or
 otherwise change the finite-state control graph, are future work.

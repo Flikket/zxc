@@ -1,8 +1,9 @@
 """Instruction-set descriptions and a tiny fixed-width bit-vector runtime.
 
-An ISA plug-in supplies exact semantics, an optional smooth surrogate, and a
-latency for every opcode.  The optimizer itself does not assume particular
-opcode names or instruction encodings.
+An ISA plug-in supplies exact semantics, an optional symbolic bit-vector
+semantics for formal checkers, an optional smooth surrogate, and a latency for
+every opcode. The optimizer itself does not assume particular opcode names or
+instruction encodings.
 """
 
 from __future__ import annotations
@@ -14,6 +15,16 @@ from typing import Callable, Iterable, Sequence
 BitProbabilities = tuple[float, ...]
 ExactEvaluator = Callable[..., int]
 SmoothEvaluator = Callable[[tuple[BitProbabilities, ...]], Sequence[float]]
+SymbolicEvaluator = Callable[[tuple[object, ...], int], object]
+
+
+def _z3_bitvec_constant(value: int, width: int) -> object:
+    """Create a Z3 bit-vector constant without importing the optional package early."""
+    try:
+        import z3
+    except ImportError as exc:  # pragma: no cover - exercised without the extra
+        raise RuntimeError("z3-solver is required for symbolic bit-vector checking") from exc
+    return z3.BitVecVal(value & ((1 << width) - 1), width)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,9 +34,10 @@ class Opcode:
     ``exact`` receives ``arity`` Python integers and returns one integer.  The
     result is truncated to the ISA's width by :class:`InstructionSet`.
 
-    ``smooth`` receives one vector of per-bit probabilities per argument and
-    must return a vector of probabilities of length ``width``.  This is a
-    search surrogate only; it is never used to decide whether code is correct.
+    ``symbolic``, when provided, maps symbolic operands and the width to an
+    expression in a formal-checker backend such as Z3. It must represent the
+    same exact operation as ``exact``. ``smooth`` is only a search surrogate;
+    it is never used to decide whether code is correct.
     """
 
     name: str
@@ -33,6 +45,7 @@ class Opcode:
     exact: ExactEvaluator
     smooth: SmoothEvaluator | None
     latency: float = 1.0
+    symbolic: SymbolicEvaluator | None = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -45,6 +58,8 @@ class Opcode:
             raise TypeError(f"{self.name}: exact semantics must be callable")
         if self.smooth is not None and not callable(self.smooth):
             raise TypeError(f"{self.name}: smooth semantics must be callable or None")
+        if self.symbolic is not None and not callable(self.symbolic):
+            raise TypeError(f"{self.name}: symbolic semantics must be callable or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +101,7 @@ class InstructionSet:
             lambda value: value,
             lambda args: args[0],
             latency=0.0,
+            symbolic=lambda args, _width: args[0],
         )
         self.width = width
         self.mask = (1 << width) - 1
@@ -200,8 +216,14 @@ def mini_bitvector_isa(width: int, latencies: dict[str, float] | None = None) ->
 
     opcodes.extend(
         (
-            Opcode("ADD", 2, lambda a, b: a + b, add_smooth, costs.get("ADD", 1.0)),
-            Opcode("SUB", 2, lambda a, b: a - b, sub_smooth, costs.get("SUB", 1.0)),
+            Opcode(
+                "ADD", 2, lambda a, b: a + b, add_smooth, costs.get("ADD", 1.0),
+                symbolic=lambda args, _width: args[0] + args[1],
+            ),
+            Opcode(
+                "SUB", 2, lambda a, b: a - b, sub_smooth, costs.get("SUB", 1.0),
+                symbolic=lambda args, _width: args[0] - args[1],
+            ),
         )
     )
     return InstructionSet(width, opcodes)
@@ -223,15 +245,42 @@ def bitwise_isa(width: int, latencies: dict[str, float] | None = None) -> Instru
 
     xor_prob = lambda a, b: a + b - 2.0 * a * b
     opcodes = (
-        Opcode("AND", 2, lambda a, b: a & b, binary(lambda a, b: a * b), cost("AND")),
-        Opcode("OR", 2, lambda a, b: a | b, binary(lambda a, b: a + b - a * b), cost("OR")),
-        Opcode("XOR", 2, lambda a, b: a ^ b, binary(xor_prob), cost("XOR")),
-        Opcode("NAND", 2, lambda a, b: ~(a & b), binary(lambda a, b: 1.0 - a * b), cost("NAND")),
-        Opcode("NOR", 2, lambda a, b: ~(a | b), binary(lambda a, b: (1.0 - a) * (1.0 - b)), cost("NOR")),
-        Opcode("XNOR", 2, lambda a, b: ~(a ^ b), binary(lambda a, b: 1.0 - xor_prob(a, b)), cost("XNOR")),
-        Opcode("NOT", 1, lambda a: ~a, unary(lambda a: 1.0 - a), cost("NOT")),
-        Opcode("CONST0", 0, lambda: 0, lambda _args: (0.0,) * width, cost("CONST0")),
-        Opcode("CONST1", 0, lambda: mask, lambda _args: (1.0,) * width, cost("CONST1")),
+        Opcode(
+            "AND", 2, lambda a, b: a & b, binary(lambda a, b: a * b), cost("AND"),
+            symbolic=lambda args, _width: args[0] & args[1],
+        ),
+        Opcode(
+            "OR", 2, lambda a, b: a | b, binary(lambda a, b: a + b - a * b), cost("OR"),
+            symbolic=lambda args, _width: args[0] | args[1],
+        ),
+        Opcode(
+            "XOR", 2, lambda a, b: a ^ b, binary(xor_prob), cost("XOR"),
+            symbolic=lambda args, _width: args[0] ^ args[1],
+        ),
+        Opcode(
+            "NAND", 2, lambda a, b: ~(a & b), binary(lambda a, b: 1.0 - a * b), cost("NAND"),
+            symbolic=lambda args, _width: ~(args[0] & args[1]),
+        ),
+        Opcode(
+            "NOR", 2, lambda a, b: ~(a | b), binary(lambda a, b: (1.0 - a) * (1.0 - b)), cost("NOR"),
+            symbolic=lambda args, _width: ~(args[0] | args[1]),
+        ),
+        Opcode(
+            "XNOR", 2, lambda a, b: ~(a ^ b), binary(lambda a, b: 1.0 - xor_prob(a, b)), cost("XNOR"),
+            symbolic=lambda args, _width: ~(args[0] ^ args[1]),
+        ),
+        Opcode(
+            "NOT", 1, lambda a: ~a, unary(lambda a: 1.0 - a), cost("NOT"),
+            symbolic=lambda args, _width: ~args[0],
+        ),
+        Opcode(
+            "CONST0", 0, lambda: 0, lambda _args: (0.0,) * width, cost("CONST0"),
+            symbolic=lambda _args, result_width: _z3_bitvec_constant(0, result_width),
+        ),
+        Opcode(
+            "CONST1", 0, lambda: mask, lambda _args: (1.0,) * width, cost("CONST1"),
+            symbolic=lambda _args, result_width: _z3_bitvec_constant(mask, result_width),
+        ),
     )
     return InstructionSet(width, opcodes)
 

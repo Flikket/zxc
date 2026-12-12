@@ -189,7 +189,9 @@ def _machine_condition_holds(
     return lhs >= rhs  # UGE
 
 
-GlobalFormalChecker = Callable[[AutomatonIR, MachineAutomaton, InstructionSet], bool | None]
+GlobalFormalChecker = Callable[
+    [AutomatonIR, MachineAutomaton, InstructionSet], bool | VerificationResult | None
+]
 
 
 def _step_reference(
@@ -345,7 +347,7 @@ def verify_automaton_candidate(
         mask = (1 << reference.width) - 1
         cases = (
             tuple(rng.getrandbits(reference.width) & mask for _ in range(reference.num_inputs))
-            for _ in range(max(1, random_trials))
+            for _ in range(max(0, random_trials))
         )
 
     checked = 0
@@ -377,6 +379,13 @@ def verify_automaton_candidate(
         )
     if formal_checker is not None:
         proof_result = formal_checker(reference, candidate, isa)
+        if isinstance(proof_result, VerificationResult):
+            return VerificationResult(
+                proof_result.status,
+                checked + proof_result.checked_inputs,
+                proof_result.counterexample,
+                proof_result.detail or "whole-automaton formal checker returned a result",
+            )
         if proof_result is True:
             return VerificationResult(
                 VerificationStatus.VERIFIED,
@@ -389,11 +398,12 @@ def verify_automaton_candidate(
                 checked,
                 detail="whole-automaton formal checker found inequivalence",
             )
-    detail = (
-        "product-state limit reached on at least one input"
-        if unknown_seen
-        else "random checks passed, but no whole-automaton proof was obtained"
-    )
+    if unknown_seen:
+        detail = "product-state limit reached on at least one input"
+    elif checked:
+        detail = "random checks passed, but no whole-automaton proof was obtained"
+    else:
+        detail = "no input samples were checked and no whole-automaton proof was obtained"
     return VerificationResult(VerificationStatus.UNKNOWN, checked, detail=detail)
 
 

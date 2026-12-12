@@ -33,7 +33,13 @@ from .global_machine import (
     verify_automaton_candidate,
 )
 from .ir import Program
-from .isa import Instruction, InstructionSet, Opcode, mini_bitvector_isa
+from .isa import (
+    Instruction,
+    InstructionSet,
+    Opcode,
+    _z3_bitvec_constant,
+    mini_bitvector_isa,
+)
 from .optimizer import SoftGuide, fit_guide, initialize_guide
 from .verify import FunctionSpec, VerificationResult, VerificationStatus, all_inputs
 
@@ -128,6 +134,9 @@ def _augment_isa_with_immediates(
                 lambda value=value: value,
                 lambda _args, bits=bits: bits,
                 latency=0.0,
+                symbolic=lambda _args, width, value=value: _z3_bitvec_constant(
+                    value, width
+                ),
             )
         )
         constants[value] = name

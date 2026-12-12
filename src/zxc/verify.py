@@ -13,7 +13,7 @@ from .isa import InstructionSet
 
 
 Oracle = Callable[..., int | Sequence[int]]
-FormalChecker = Callable[[Program, InstructionSet, "FunctionSpec"], bool | None]
+SymbolicOracle = Callable[[Sequence[object], int], int | Sequence[object]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,12 +21,19 @@ class FunctionSpec:
     """Observable behavior of a source IR fragment.
 
     ``oracle`` is the source/IR interpreter, called with one integer per input.
-    A scalar result is normalized to a one-element tuple.
+    A scalar result is normalized to a one-element tuple. Optional symbolic
+    reference data lets a formal checker encode the source, rather than infer it
+    from arbitrary Python code. ``symbolic_oracle``, when present, receives one
+    symbolic input per argument and the bit width, then returns a scalar or a
+    sequence of symbolic outputs.
     """
 
     num_inputs: int
     num_outputs: int
     oracle: Oracle
+    reference_program: Program | None = None
+    reference_isa: InstructionSet | None = None
+    symbolic_oracle: SymbolicOracle | None = None
 
     def __post_init__(self) -> None:
         if self.num_inputs < 0:
@@ -35,6 +42,12 @@ class FunctionSpec:
             raise ValueError("num_outputs must be at least 1")
         if not callable(self.oracle):
             raise TypeError("oracle must be callable")
+        if (self.reference_program is None) != (self.reference_isa is None):
+            raise ValueError("reference_program and reference_isa must be supplied together")
+        if self.symbolic_oracle is not None and not callable(self.symbolic_oracle):
+            raise TypeError("symbolic_oracle must be callable or None")
+        if self.symbolic_oracle is not None and self.reference_program is not None:
+            raise ValueError("choose either symbolic_oracle or a reference program")
 
     def expected(self, inputs: Sequence[int], width: int) -> tuple[int, ...]:
         if len(inputs) != self.num_inputs:
@@ -61,7 +74,13 @@ class FunctionSpec:
         def oracle(*inputs: int) -> tuple[int, ...]:
             return isa.execute(reference, num_inputs, inputs)
 
-        return cls(num_inputs, len(reference.outputs), oracle)
+        return cls(
+            num_inputs,
+            len(reference.outputs),
+            oracle,
+            reference_program=reference,
+            reference_isa=isa,
+        )
 
 
 class VerificationStatus(str, Enum):
@@ -80,6 +99,11 @@ class VerificationResult:
     @property
     def equivalent(self) -> bool:
         return self.status is VerificationStatus.VERIFIED
+
+
+FormalChecker = Callable[
+    [Program, InstructionSet, FunctionSpec], bool | VerificationResult | None
+]
 
 
 def all_inputs(num_inputs: int, width: int):
@@ -132,6 +156,13 @@ def verify(
         )
     if formal_checker is not None:
         proof_result = formal_checker(program, isa, spec)
+        if isinstance(proof_result, VerificationResult):
+            return VerificationResult(
+                proof_result.status,
+                checked + proof_result.checked_inputs,
+                proof_result.counterexample,
+                proof_result.detail or "formal checker returned a result",
+            )
         if proof_result is True:
             return VerificationResult(
                 VerificationStatus.VERIFIED,

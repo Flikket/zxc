@@ -1,5 +1,8 @@
 """Small deterministic FSM examples for exercising the global ISA search.
 
+Includes a six-operation cancellable arithmetic chain and a four-block,
+twenty-operation identity pipeline that lowers to direct parameter forwarding.
+
 Run from the repository root with:
 
     PYTHONPATH=src python examples/global_benchmarks.py
@@ -167,6 +170,98 @@ def two_bit_absolute_value() -> Benchmark:
     )
 
 
+def cancellable_arithmetic_chain() -> Benchmark:
+    """A six-instruction chain whose net effect is to return the input."""
+    ir = AutomatonIR(
+        width=2,
+        num_inputs=1,
+        num_outputs=1,
+        states=(
+            AutomatonState(
+                "main",
+                1,
+                7,
+                (
+                    IRInstruction("ADD", 1, (Register(0), Immediate(1))),
+                    IRInstruction("SUB", 2, (Register(1), Immediate(1))),
+                    IRInstruction("XOR", 3, (Register(2), Immediate(0))),
+                    IRInstruction("AND", 4, (Register(3), Immediate(3))),
+                    IRInstruction("OR", 5, (Register(4), Immediate(0))),
+                    IRInstruction("ADD", 6, (Register(5), Immediate(0))),
+                ),
+                (Transition(None, arguments=(Register(6),)),),
+            ),
+        ),
+        initial_state="main",
+    )
+    return Benchmark(
+        "cancellable-arithmetic-chain",
+        "Six serial arithmetic/bitwise operations cancel to the identity function.",
+        ir,
+        iterations=25,
+        gradient_steps=0,
+        global_proposal_probability=0.35,
+        seed=2,
+        extra_params=0,
+        extra_instruction_slots=1,
+    )
+
+
+def four_stage_identity_pipeline() -> Benchmark:
+    """A four-block pipeline with five cancellable operations in each block."""
+    width = 4
+    mask = (1 << width) - 1
+    identity_chain = (
+        ("ADD", 1),
+        ("SUB", 1),
+        ("XOR", 0),
+        ("AND", mask),
+        ("OR", 0),
+    )
+    states: list[AutomatonState] = []
+    for stage in range(4):
+        instructions: list[IRInstruction] = []
+        source_register = 0
+        for destination, (opcode, constant) in enumerate(identity_chain, start=1):
+            instructions.append(
+                IRInstruction(
+                    opcode,
+                    destination,
+                    (Register(source_register), Immediate(constant)),
+                )
+            )
+            source_register = destination
+        target = f"stage_{stage + 1}" if stage < 3 else None
+        states.append(
+            AutomatonState(
+                f"stage_{stage}",
+                1,
+                1 + len(instructions),
+                tuple(instructions),
+                (Transition(target, arguments=(Register(source_register),)),),
+            )
+        )
+
+    ir = AutomatonIR(
+        width=width,
+        num_inputs=1,
+        num_outputs=1,
+        states=tuple(states),
+        initial_state="stage_0",
+    )
+    return Benchmark(
+        "four-stage-identity-pipeline",
+        "Four blocks each run five identity-preserving operations before forwarding the value.",
+        ir,
+        iterations=2_000,
+        gradient_steps=0,
+        global_proposal_probability=0.35,
+        seed=4,
+        extra_params=0,
+        extra_instruction_slots=1,
+    )
+
+
 def _format_source_ir(ir: AutomatonIR) -> list[str]:
     lines = [f"  entry map: {ir.entry_arguments}"]
     for state in ir.states:
@@ -224,6 +319,13 @@ def _print_step(step) -> None:
 
 
 def run_benchmark(benchmark: Benchmark, *, trace: bool = False) -> None:
+    print(f"\n=== {benchmark.name} ===")
+    print(benchmark.description)
+    print("source FSM:")
+    print("\n".join(_format_source_ir(benchmark.ir)))
+    if trace:
+        print("proposal trace:")
+
     isa = mini_bitvector_isa(benchmark.ir.width)
     result = optimize_automaton_global(
         benchmark.ir,
@@ -255,10 +357,6 @@ def run_benchmark(benchmark: Benchmark, *, trace: bool = False) -> None:
                 f"source={expected}, machine={actual}, lowered={lowered}"
             )
 
-    print(f"\n=== {benchmark.name} ===")
-    print(benchmark.description)
-    print("source FSM:")
-    print("\n".join(_format_source_ir(benchmark.ir)))
     print(
         f"cost {result.initial_cost:.3f} -> {result.best_cost:.3f}; "
         f"verified {result.best_verification.checked_inputs} inputs; "
@@ -269,16 +367,25 @@ def run_benchmark(benchmark: Benchmark, *, trace: bool = False) -> None:
             f"smooth-guide loss {result.guide_loss_before:.4f} "
             f"-> {result.guide_loss_after:.4f}"
         )
-    print("best ISA machine:")
+    print("best ISA machine (fixed search slots may include dead instructions):")
     print("\n".join(_format_machine(result)))
+    print("lowered candidate IR (NOPs and dead instructions removed):")
+    print("\n".join(_format_source_ir(candidate_ir)))
 
 
-def main() -> None:
-    benchmarks = (
+def all_benchmarks() -> tuple[Benchmark, ...]:
+    """Return the deterministic suite shared by demos and native reports."""
+    return (
         redundant_guarded_identity(),
         inter_block_sum_forwarding(),
         two_bit_absolute_value(),
+        cancellable_arithmetic_chain(),
+        four_stage_identity_pipeline(),
     )
+
+
+def main() -> None:
+    benchmarks = all_benchmarks()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--trace",
