@@ -141,7 +141,30 @@ shape for a run; they are search capacity, not hardware register limits. The
 default global cost uses ISA critical paths, ordered guard latency, live edge
 transfers, and the mean over a small exhaustive or sampled input set. These
 latencies are placeholders; pass `GlobalCostModel` or a custom callable to model
-a target more carefully.
+a target more carefully. For the x86-64 stack-slot backend,
+`X86_64CostProfile` combines opcode/branch/edge latency terms with an optional
+static assembly-instruction proxy (not encoded bytes). A profile can optimize
+latency, the size proxy, or a weighted sum; the native runner separately reports
+actual object bytes and timings. Example:
+
+```python
+from zxc import X86_64CostProfile, optimize_automaton_global
+
+profile = X86_64CostProfile(
+    name="x86-64-stack-slot-latency-v1",
+    branch_mispredict_latency=0.5,
+)
+result = optimize_automaton_global(
+    ir,
+    profile.make_isa(ir.width),
+    cost_model=profile.make_cost_model(),
+    extra_params=0,
+)
+```
+
+The sampled branch-misprediction term uses the less frequent outcome at each
+guard site as a static-majority heuristic; it is configurable and does not model
+a particular processor's dynamic predictor.
 
 The smooth guide is fitted per block from the mechanically lowered seed, while
 MCMC proposals and hard equivalence checks operate on the whole FSM. Small
@@ -241,20 +264,40 @@ on_step=callback)`; each callback receives a `GlobalSearchStep`.
 
 To compile the baseline and lowered candidate with GCC, exhaustively compare
 native outputs, and write a JSON report containing source/lowered IR, search
-settings, function text size, and repeated runtime measurements on an x86-64
-host (`gcc` and `nm` required), run:
+settings, the x86 cost profile, exact function bytes, and repeated timings
+(`gcc` and `nm` required), run:
 
 ```sh
 PYTHONPATH=src python examples/native_benchmark_report.py \
   --benchmark four-stage-identity-pipeline --iterations 10000000 --repeats 9 \
-  --output /tmp/zxc-native-report.json
+  --pin-cpu 0 --output /tmp/zxc-native-report.json
 ```
 
-By default, each sample now runs 10 million calls after warm-up. The JSON includes
-per-sample durations plus median/p25/p75/MAD summaries for wall time and thread
-CPU time (which excludes time descheduled by the OS when available). Timing is
-still host-specific; for tighter comparisons, run on an otherwise idle,
-CPU-pinned machine and compare several independent report runs.
+Replace CPU `0` with a CPU in the process's allowed affinity mask. Each report
+records the CPU model, affinity, compiler, objective profile, static
+assembly-instruction proxy, and exact object bytes. To produce three independent
+pinned runs and fit a host-specific affine calibration, use:
+
+```sh
+for run in 1 2 3; do
+  PYTHONPATH=src python examples/native_benchmark_report.py \
+    --pin-cpu 0 --extra-params 0 --iterations 5000000 --repeats 7 \
+    --cost-profile profiles/x86_64_stack_slot_latency.json \
+    --output "/tmp/x86-run-${run}.json"
+done
+PYTHONPATH=src python examples/analyze_native_cost.py \
+  --metric thread_cpu --output /tmp/x86-analysis.json \
+  --profile-output /tmp/x86-calibrated-profile.json \
+  /tmp/x86-run-1.json /tmp/x86-run-2.json /tmp/x86-run-3.json
+```
+
+The analyzer reports Pearson/Spearman correlation, leave-one-benchmark-out
+error, paired model/native improvement agreement, regressions across independent
+runs, and how well assembly instruction count tracks encoded object bytes. Its
+affine fit predicts absolute nanoseconds; it does not fix ranking mistakes and
+must not be extrapolated beyond the measured backend/CPU without validation.
+Timing reports include per-sample durations plus median/p25/p75/MAD summaries
+for wall time and thread CPU time (which excludes descheduling when available).
 
 ## Straight-line optimizer
 

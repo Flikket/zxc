@@ -50,8 +50,10 @@ class GlobalCostModel:
 
     Local instruction critical paths use opcode latencies from the ISA.
     ``edge_argument_latency`` is charged once per live target parameter on the
-    selected edge. ``branch_latency`` is charged for each ordered guard tested.
-    Repeated machine configurations cost a prefix plus one loop cycle, not an
+    selected edge. ``branch_latency`` is charged for each ordered guard tested;
+    ``branch_mispredict_latency`` optionally adds an input-sample estimate based
+    on the less frequent outcome at each static guard site. Repeated machine
+    configurations cost a prefix plus one loop cycle, not an
     estimated full trip count; traces exceeding ``max_trace_steps`` are treated
     as infinite-cost. These defaults are placeholders, not hardware measurements.
     """
@@ -61,11 +63,13 @@ class GlobalCostModel:
     return_value_latency: float = 0.0
     aggregation: str = "mean"
     max_trace_steps: int = 20_000
+    branch_mispredict_latency: float = 0.0
 
     def __post_init__(self) -> None:
         for name, value in (
             ("edge_argument_latency", self.edge_argument_latency),
             ("branch_latency", self.branch_latency),
+            ("branch_mispredict_latency", self.branch_mispredict_latency),
             ("return_value_latency", self.return_value_latency),
         ):
             if not math.isfinite(value) or value < 0:
@@ -425,6 +429,54 @@ def _cost_inputs(
     )
 
 
+def _branch_misprediction_penalty(
+    machine: MachineAutomaton,
+    isa: InstructionSet,
+    inputs: Sequence[Sequence[int]],
+    *,
+    penalty: float,
+    max_trace_steps: int,
+) -> float:
+    """Estimate a static-majority branch penalty from the cost input sample.
+
+    At each guarded row, the less frequent of the true/false outcomes is used
+    as the estimated misprediction count. This deliberately remains a profile
+    heuristic: it does not model a particular CPU's dynamic predictor state.
+    """
+    if penalty == 0.0 or not inputs:
+        return 0.0
+    states = {state.name: state for state in machine.states}
+    outcomes: dict[tuple[str, int], list[int]] = {}
+    mask = (1 << machine.width) - 1
+
+    for values in inputs:
+        external = tuple(int(value) & mask for value in values)
+        state = states[machine.initial_state]
+        parameters = tuple(
+            _read_entry(value, external, mask) for value in machine.entry_arguments
+        )
+        seen: set[tuple[str, tuple[int, ...]]] = set()
+        for _ in range(max_trace_steps):
+            configuration = (state.name, parameters)
+            if configuration in seen:
+                break
+            seen.add(configuration)
+            edge_index, payload = _machine_step(machine, isa, state, parameters)
+            for guard_index, edge in enumerate(state.transitions[: edge_index + 1]):
+                if edge.condition is None:
+                    continue
+                counts = outcomes.setdefault((state.name, guard_index), [0, 0])
+                counts[0 if guard_index == edge_index else 1] += 1
+            edge = state.transitions[edge_index]
+            if edge.target is None:
+                break
+            state = states[edge.target]
+            parameters = payload
+
+    estimated_misses = sum(min(taken, not_taken) for taken, not_taken in outcomes.values())
+    return penalty * estimated_misses / len(inputs)
+
+
 def _candidate_cost(
     machine: MachineAutomaton,
     isa: InstructionSet,
@@ -445,6 +497,13 @@ def _candidate_cost(
             value = max(path_costs)
         else:
             value = sum(path_costs) / len(path_costs)
+        value += _branch_misprediction_penalty(
+            machine,
+            isa,
+            inputs,
+            penalty=cost_model.branch_mispredict_latency,
+            max_trace_steps=cost_model.max_trace_steps,
+        )
     if math.isnan(value) or value < 0:
         raise ValueError("global cost model must return a non-negative value, not NaN")
     # Positive infinity marks a censored/over-budget trace. The search rejects

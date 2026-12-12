@@ -2,21 +2,26 @@
 
 Run from the repository root with:
 
-    PYTHONPATH=src python examples/native_benchmark_report.py
+    PYTHONPATH=src python examples/native_benchmark_report.py --pin-cpu 0
 
-The runner uses the x86-64 subset backend and GNU GCC/binutils. Timings are
-host-specific microbenchmarks; they are not portable performance claims.
+The runner uses the x86-64 subset backend and GNU GCC/binutils. An optional
+``--cost-profile`` JSON selects a target objective; ``--pin-cpu`` records and
+pins the process affinity. Timings are host-specific microbenchmarks, not
+portable performance claims.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import shutil
 import statistics
 import subprocess
 import tempfile
+import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Sequence
 
@@ -27,8 +32,9 @@ from zxc import (
     InputValue,
     Register,
     VerificationStatus,
+    X86_64CostProfile,
     X86_64Subset,
-    mini_bitvector_isa,
+    count_x86_64_assembly_instructions,
     optimize_automaton_global,
 )
 from zxc.verify import all_inputs
@@ -340,8 +346,11 @@ def _measure_one(
     nm: str,
     iterations: int,
     repeats: int,
+    cost_profile: X86_64CostProfile,
+    cpu_model: str | None,
+    compiler_version: str,
 ) -> dict[str, object]:
-    isa = mini_bitvector_isa(benchmark.ir.width)
+    isa = cost_profile.make_isa(benchmark.ir.width)
     result = optimize_automaton_global(
         benchmark.ir,
         isa,
@@ -350,6 +359,7 @@ def _measure_one(
         iterations=benchmark.iterations,
         gradient_steps=benchmark.gradient_steps,
         global_proposal_probability=benchmark.global_proposal_probability,
+        cost_model=cost_profile.make_cost_model(),
         max_exhaustive_bits=16,
         max_cost_exhaustive_bits=10,
         seed=benchmark.seed,
@@ -479,8 +489,23 @@ def _measure_one(
             "verified_candidates": result.verified_candidates,
             "model_cost_before": result.initial_cost,
             "model_cost_best": result.best_cost,
+            "predicted_native_ns_before": cost_profile.predict_native_ns(
+                result.initial_cost,
+                cpu_model=cpu_model,
+                compiler=compiler_version,
+            ),
+            "predicted_native_ns_best": cost_profile.predict_native_ns(
+                result.best_cost,
+                cpu_model=cpu_model,
+                compiler=compiler_version,
+            ),
         },
         "native_x86_64": {
+            "assembly_instruction_proxy": {
+                "baseline": count_x86_64_assembly_instructions(baseline_assembly),
+                "optimized": count_x86_64_assembly_instructions(optimized_assembly),
+                "description": "static emitted instruction count; not encoded byte size",
+            },
             "code_bytes": {
                 "baseline": baseline_size,
                 "optimized": optimized_size,
@@ -504,6 +529,34 @@ def _measure_one(
     }
 
 
+def _cpu_model() -> str | None:
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.lower().startswith("model name") and ":" in line:
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or None
+
+
+def _available_cpu_affinity() -> list[int] | None:
+    if not hasattr(os, "sched_getaffinity"):
+        return None
+    return sorted(os.sched_getaffinity(0))
+
+
+def _pin_process_to_cpu(cpu: int) -> list[int]:
+    if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+        raise ValueError("CPU pinning is not supported on this platform")
+    allowed = set(os.sched_getaffinity(0))
+    if cpu not in allowed:
+        raise ValueError(
+            f"CPU {cpu} is outside the process affinity mask {sorted(allowed)}"
+        )
+    os.sched_setaffinity(0, {cpu})
+    return sorted(os.sched_getaffinity(0))
+
+
 def main() -> None:
     benchmarks = all_benchmarks()
     choices = tuple(benchmark.name for benchmark in benchmarks)
@@ -516,14 +569,47 @@ def main() -> None:
     )
     parser.add_argument("--iterations", type=int, default=10_000_000)
     parser.add_argument("--repeats", type=int, default=9)
+    parser.add_argument(
+        "--extra-params",
+        type=int,
+        help="override per-block search parameter capacity",
+    )
+    parser.add_argument(
+        "--extra-instruction-slots",
+        type=int,
+        help="override per-block search instruction-slot capacity",
+    )
     parser.add_argument("--compiler", default="gcc")
     parser.add_argument("--nm", default="nm")
+    parser.add_argument("--cost-profile", type=Path, help="load an x86-64 profile JSON")
+    parser.add_argument(
+        "--pin-cpu",
+        type=int,
+        help="pin the process and child benchmark to this CPU",
+    )
     parser.add_argument("--output", type=Path, help="write JSON here instead of stdout")
     args = parser.parse_args()
     if args.iterations < 1 or args.repeats < 1:
         parser.error("--iterations and --repeats must be positive")
+    if args.extra_params is not None and args.extra_params < 0:
+        parser.error("--extra-params must be non-negative")
+    if args.extra_instruction_slots is not None and args.extra_instruction_slots < 0:
+        parser.error("--extra-instruction-slots must be non-negative")
     if platform.machine().lower() not in {"x86_64", "amd64"}:
         parser.error("native measurements require an x86-64 host")
+    try:
+        affinity = (
+            _pin_process_to_cpu(args.pin_cpu)
+            if args.pin_cpu is not None
+            else _available_cpu_affinity()
+        )
+        cost_profile = (
+            X86_64CostProfile.from_json_file(args.cost_profile)
+            if args.cost_profile is not None
+            else X86_64CostProfile()
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     compiler = shutil.which(args.compiler)
     nm = shutil.which(args.nm)
@@ -533,13 +619,35 @@ def main() -> None:
         parser.error(f"nm tool not found: {args.nm}")
 
     compiler_version = _run((compiler, "--version")).stdout.splitlines()[0]
+    cpu_model = _cpu_model()
     selected_names = set(args.benchmark or choices)
     selected = [benchmark for benchmark in benchmarks if benchmark.name in selected_names]
+    selected = [
+        replace(
+            benchmark,
+            **(
+                {"extra_params": args.extra_params}
+                if args.extra_params is not None
+                else {}
+            ),
+            **(
+                {"extra_instruction_slots": args.extra_instruction_slots}
+                if args.extra_instruction_slots is not None
+                else {}
+            ),
+        )
+        for benchmark in selected
+    ]
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "run_id": uuid.uuid4().hex,
+        "cost_profile": cost_profile.to_record(),
         "environment": {
             "platform": platform.platform(),
             "machine": platform.machine(),
+            "cpu_model": cpu_model,
+            "cpu_affinity": affinity,
+            "pinned_cpu": args.pin_cpu,
             "compiler": compiler_version,
             "compiler_flags": ["-O2", "-std=c11"],
             "assembly_backend": "zxc.X86_64Subset",
@@ -549,7 +657,9 @@ def main() -> None:
             "are checked against the source IR over the complete finite input domain. "
             "A C harness warms up, alternates timing order, and uses long repeated samples; "
             "reports include median, p25, p75, and median absolute deviation for both wall "
-            "and thread CPU time. Function text size is read from the object symbol table."
+            "and thread CPU time. Function text size is read from the object symbol table. "
+            "The search objective and its x86-64 cost profile are included verbatim; the "
+            "assembly-instruction proxy is reported separately from exact object bytes."
         ),
         "benchmarks": [
             _measure_one(
@@ -558,6 +668,9 @@ def main() -> None:
                 nm=nm,
                 iterations=args.iterations,
                 repeats=args.repeats,
+                cost_profile=cost_profile,
+                cpu_model=cpu_model,
+                compiler_version=compiler_version,
             )
             for benchmark in selected
         ],

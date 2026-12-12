@@ -16,6 +16,7 @@ from .ir import Program
 from .isa import Instruction, InstructionSet, Opcode, bitwise_isa, mini_bitvector_isa
 from .mini_isa import MiniISA, MiniInstruction, MiniProgram, lower_naive
 from .x86_64 import X86_64Subset, x86_64_alu_isa
+from .x86_64_profile import X86_64CostProfile, count_x86_64_assembly_instructions
 from .optimizer import OptimizationResult, SoftGuide, fit_guide, initialize_guide, optimize
 from .verify import (
     FunctionSpec,
@@ -78,9 +79,11 @@ __all__ = [
     "Transition",
     "VerificationResult",
     "VerificationStatus",
+    "X86_64CostProfile",
     "X86_64Subset",
     "Z3BitVectorChecker",
     "bitwise_isa",
+    "count_x86_64_assembly_instructions",
     "fit_guide",
     "initialize_guide",
     "lower_naive",

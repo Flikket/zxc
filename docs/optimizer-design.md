@@ -34,9 +34,10 @@ is not sufficient because blocks communicate through the transition table.
 
 The initial search reserves a fixed number of extra parameters and instruction
 slots per block. This lets MCMC alter inter-block dataflow without changing the
-candidate dimensions during a chain. State names, targets, row order, and the
-presence/order of guard rows stay fixed; current guard predicates/operands,
-programs, output maps, entry arguments, and edge payloads are mutable. State
+candidate dimensions during a chain. State names/count, transition-row
+count/order, and guard presence stay fixed; a row may retarget to an existing
+state with compatible arity or to `return`. Current guard predicates/operands,
+programs, output maps, entry arguments, and edge payloads are also mutable. State
 splitting/merging and changes to the control-table shape remain future work.
 
 ## Why this shape
@@ -89,15 +90,41 @@ ready(result_i) = max(ready(used operands)) + opcode_latency
 program_time    = max(ready(outputs))
 ```
 
-Opcode latencies come from the ISA description. The global default adds
+Opcode latencies come from the ISA description. The generic global model adds
 ordered guard checks and a per-live-parameter cost for explicit edge transfers;
-it aggregates the resulting deterministic traces over exhaustive or sampled
-external inputs. For a repeated machine configuration it scores the prefix plus
-one cycle, not the unknown number of runtime loop iterations. A custom global
-`cost_model` can replace this prototype with a profile- or hardware-calibrated
-objective. The ISA alone does not define wall-clock speed: issue width,
-pipelining, memory latency, cache behavior, frequency, and instruction encoding
-can all change the ranking.
+it aggregates deterministic traces over exhaustive or sampled external inputs.
+For a repeated machine configuration it scores the prefix plus one cycle, not
+the unknown number of runtime loop iterations.
+
+`X86_64CostProfile` is the first backend-specific profile. It supplies separate
+opcode, branch, branch-outcome, edge-transfer, and return costs; its optional
+static x86 assembly-instruction count can be weighted with the latency score or
+used alone. The branch-outcome term approximates a static majority predictor
+from the configured input samples; it is not a dynamic branch-predictor model.
+The size term is explicitly a proxy, while the runner measures encoded object
+bytes. Profile JSON is included in every native report and can be calibrated
+from independent pinned runs with `examples/analyze_native_cost.py`.
+
+On the current virtualized Intel Xeon/GCC 12.2 x86-64 host, three independent
+CPU-0-pinned runs over five small control programs (15 paired run measurements)
+using profile `x86-64-stack-slot-latency-v1` and `extra_params=0` produced a
+Pearson correlation of 0.932 and Spearman correlation of 0.578 between model
+score and median thread-CPU ns/call. The affine fit's leave-one-program-out
+RMSE was 1.67 ns/call, so absolute prediction remains weak across different
+program shapes. Model/native improvement direction agreed in all five pairs and
+there were no median regressions across the 15 independent report pairs; speedup
+ranged from about 1.06x to 5.49x. Static emitted instruction count tracked exact
+object bytes closely in this small sample (Pearson 0.998), but it is not an
+encoding model. Earlier unprofiled runs showed that a lower abstract score can
+still regress native latency when extra search parameters or unpredictable
+branches are involved. These are host- and suite-specific observations, not a
+portable performance claim.
+
+The ISA alone does not define wall-clock speed: issue width, pipelining, memory
+latency, register pressure, cache behavior, frequency, branch-predictor state,
+and instruction encoding can all change the ranking. Use the calibrated profile
+as a target-specific proposal objective, then validate native output on the
+control suite.
 
 ## Correctness boundary
 
@@ -132,9 +159,11 @@ Implemented now:
   widths 1–64 by masking narrower values. Straight-line optimizer results can
   be emitted too; mini-ISA NAND/NOR/XNOR and constants expand into native x86
   subset operations.
-- An x86 ALU descriptor for the generic optimizer (`ADD`, `SUB`, `AND`, `OR`,
-  `XOR`, `NOT`). Its default latency values are placeholders, not CPU
-  measurements.
+- An x86 ALU descriptor plus `X86_64CostProfile` (`ADD`, `SUB`, bitwise
+  pseudo-ops, and constants). Profiles can tune opcode/branch/edge latency,
+  include a sampled branch-outcome penalty, and optionally optimize static
+  emitted instruction count or a weighted combination. Defaults are explicit
+  profile assumptions, not universal CPU timings.
 - Pure fixed-width bit-vector instruction sets with exact and smooth semantics,
   fixed-slot SSA programs, dead-code/NOP removal, and an unlimited-issue
   critical-path model.
@@ -152,24 +181,26 @@ Implemented now:
 - A per-block smooth guide trained from the naive whole-FSM lowering, with
   global MCMC proposals and whole-automaton hard verification. Large-domain
   mutations remain rejected unless a formal checker proves them.
-- A default global latency model that combines local ISA critical paths,
-  ordered guard checks, and live edge transfers. It aggregates exhaustive or
-  sampled input traces; costs are placeholders, not hardware measurements.
+- A global latency model that combines local ISA critical paths, ordered guard
+  checks, sampled branch-outcome estimates, and live edge transfers. The
+  x86-specific profile can optionally add a static assembly-instruction proxy;
+  measured time and exact object bytes remain a separate benchmark result.
 - Exhaustive finite-domain equivalence checking and an optional formal-checker
   hook. Tests assemble and execute both lowered global candidates and the
   baseline x86 subset when `gcc` is available on x86-64.
 
 Not implemented yet:
 
-- Control-table shape changes: no state splitting/merging, target changes, or
-  insertion/removal/reordering of guard rows. Existing guard predicates and
-  operands can change, but the row structure stays fixed.
-- Profile-guided path probabilities, dynamic loop trip-count modeling,
-  hardware-calibrated edge/branch costs, or instruction-encoding costs. The
-  default loop score charges a prefix plus one repeated cycle, not a full
-  wall-clock runtime model.
+- Control-table shape changes: no state splitting/merging or
+  insertion/removal/reordering of guard rows. Existing targets can retarget
+  within compatible arities, but the row structure stays fixed.
+- Dynamic loop trip-count modeling, register-pressure/issue-width models,
+  dynamic branch-predictor state, and exact instruction-encoding costs. The
+  loop score charges a prefix plus one repeated cycle, not a full wall-clock
+  runtime model; the x86 assembly-size proxy is only a static instruction count.
 - Memory, aliasing, side effects, binary encoding, full ABI support, instruction
-  scheduling, a parser/source-language frontend, or a bit-vector SMT backend.
+  scheduling, or a parser/source-language frontend. Optional SMT proofs cover
+  the current pure bit-vector IR, not these missing effects.
 
 The automaton IR is a deliberately tiny first contract, not a claim that every
 program has been described. “Arbitrary ISA” is an opcode plug-in interface for
@@ -180,11 +211,11 @@ separate lowered `AutomatonIR` candidate.
 
 ## Next decisions to make
 
-1. Decide how memory and side effects enter block parameters and explicit edge
-   payloads; the current IR is pure register computation.
-2. Improve global cost modeling with path profiles, loop trip counts, real edge
-   transfer/branch costs, and hardware measurements.
+1. Expand the x86 control set with loops and more branch distributions, then
+   cross-validate profiles across independent CPU/compiler configurations.
+2. Improve the target model with register-pressure/issue-width and dynamic loop
+   behavior; the current stack-slot emitter is a correctness-first backend.
 3. Add CFG-shape proposals such as state splitting/merging, guarded by
    whole-automaton equivalence checking.
-4. Choose a proof backend for larger bit-vector domains and looping automata.
-   The current stack-slot lowering is for correctness, not performance.
+4. Decide how memory and side effects enter block parameters and explicit edge
+   payloads; the current IR is pure register computation.
