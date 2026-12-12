@@ -94,6 +94,10 @@ stable for the cache lifetime; built-in bit-vector ISAs opt in. If that
 condition is absent or uncertain, requested caches are disabled and the normal
 verifier runs. Both options are off by default, and `GlobalSearchResult` exposes
 step and trace cache hits, misses, invalidations, evictions, and entry counts.
+`examples/global_verification_cache_benchmark.py` compares the full and cached
+verifiers on the same exhaustive candidate sequence and refuses to report a
+benchmark if their verification results differ. Its timings include both cache
+lookup/invalidation overhead and the product walks that still have to run.
 
 ## Search tracing, schedules, and comparative budgets
 

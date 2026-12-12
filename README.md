@@ -195,7 +195,17 @@ side-effect-free, and stable for the cache's lifetime. Built-in bit-vector ISAs
 make this declaration; uncertified ISAs always use the full verifier path even
 when a cache option is requested. Both options are off by default, and
 `GlobalSearchResult` reports their hits, misses, invalidations, evictions, and
-current entries.
+current entries. To compare full verification with trace reuse over the same
+candidate sequence, run the standalone microbenchmark:
+
+```sh
+PYTHONPATH=src python examples/global_verification_cache_benchmark.py \
+  --repetitions 20 --chain-length 24
+```
+
+It checks that both paths return identical whole-FSM results before reporting
+timings and cache counters; the measured speedup is workload- and machine-
+dependent.
 
 ### Optional Z3 bit-vector proof checker
 
