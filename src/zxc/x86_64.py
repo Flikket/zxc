@@ -201,10 +201,20 @@ class X86_64Subset:
             target_register = next_register
             next_register += 1
 
-            if op.name == "CONST0":
-                actions.append(IRInstruction("MOV", target_register, (Immediate(0),)))
-            elif op.name == "CONST1":
-                actions.append(IRInstruction("MOV", target_register, (Immediate(1),)))
+            if op.arity == 0:
+                # Any zero-arity opcode is a compile-time constant. Evaluate it
+                # with its exact semantics and materialize the masked value:
+                # CONST1 is all ones, not the integer 1, for widths above one.
+                value = op.exact()
+                if not isinstance(value, int):
+                    raise TypeError(f"{op.name}.exact must return int")
+                actions.append(
+                    IRInstruction(
+                        "MOV",
+                        target_register,
+                        (Immediate(value & ((1 << isa.width) - 1)),),
+                    )
+                )
             elif op.name in {"ADD", "SUB", "AND", "OR", "XOR", "NOT"}:
                 actions.append(IRInstruction(op.name, target_register, sources))
             elif op.name in {"NAND", "NOR", "XNOR"}:

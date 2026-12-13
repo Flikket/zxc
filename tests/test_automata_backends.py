@@ -333,6 +333,42 @@ class AutomataBackendTests(unittest.TestCase):
                 self.assertEqual(function(left, right), (~(left & right)) & ((1 << 64) - 1))
 
     @unittest.skipUnless(shutil.which("gcc") and platform.machine() == "x86_64", "needs x86-64 gcc")
+    def test_straight_line_constants_emit_their_exact_masked_values(self):
+        width = 8
+        isa = mini_bitvector_isa(width)
+        mask = (1 << width) - 1
+        programs = {
+            "zxc_const0_fn": Program((isa.make_instruction("CONST0"),), (2,)),
+            "zxc_const1_fn": Program((isa.make_instruction("CONST1"),), (2,)),
+            "zxc_const1_xor_fn": Program(
+                (isa.make_instruction("CONST1"), isa.make_instruction("XOR", 2, 0)),
+                (3,),
+            ),
+        }
+        # CONST1 is all ones, not the integer one, for any width above one bit.
+        self.assertEqual(isa.execute(programs["zxc_const1_fn"], 2, (5, 9)), (mask,))
+        self.assertEqual(
+            isa.execute(programs["zxc_const1_xor_fn"], 2, (5, 9)), (mask ^ 5,)
+        )
+        for symbol, program in programs.items():
+            expected = isa.execute(program, 2, (5, 9))
+            assembly = X86_64Subset().emit_program(program, isa, 2, symbol)
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "const.s"
+                library = Path(directory) / "const.so"
+                source.write_text(assembly)
+                subprocess.run(
+                    ["gcc", "-shared", "-fPIC", str(source), "-o", str(library)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                function = getattr(ctypes.CDLL(str(library)), symbol)
+                function.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+                function.restype = ctypes.c_uint64
+                self.assertEqual(function(5, 9), expected[0])
+
+    @unittest.skipUnless(shutil.which("gcc") and platform.machine() == "x86_64", "needs x86-64 gcc")
     def test_x86_64_masks_narrow_bitvector_results(self):
         ir = AutomatonIR(
             width=8,
